@@ -384,6 +384,31 @@ class MMS_Admin {
 
 		$recent = is_array( $recent ) ? $recent : array();
 
+		$seen_key  = 'mms_dashboard_seen_at';
+		$user_id   = get_current_user_id();
+		$last_seen = (string) get_user_meta( $user_id, $seen_key, true );
+		$new_since = 0;
+
+		if ( '' !== $last_seen ) {
+			$new_since = (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$wpdb->prepare(
+					"SELECT COUNT(*) FROM {$app_table} WHERE submitted_at IS NOT NULL AND submitted_at > %s AND archived_at IS NULL AND previous_application_id = 0",
+					$last_seen
+				)
+			);
+		}
+
+		update_user_meta( $user_id, $seen_key, current_time( 'mysql' ) );
+
+		$bell_label = $new_since > 0
+			? sprintf(
+				/* translators: %s: number of new registrations */
+				_n( '%s new company registration since your last visit', '%s new company registrations since your last visit', $new_since, 'mms-membership' ),
+				number_format_i18n( $new_since )
+			)
+			: __( 'Company list', 'mms-membership' );
+		$bell_badge = $new_since > 99 ? '99+' : number_format_i18n( $new_since );
+
 		$analytics = self::dashboard_analytics();
 		$months    = $analytics['months'];
 		$app_chart = self::line_chart( $analytics['applications'] );
@@ -509,6 +534,13 @@ class MMS_Admin {
 					</p>
 				</div>
 				<div class="mms-hero-actions">
+					<a class="mms-bell<?php echo $new_since > 0 ? ' has-new' : ''; ?>" href="<?php echo esc_url( $detail_base ); ?>" title="<?php echo esc_attr( $bell_label ); ?>">
+						<span class="dashicons dashicons-bell" aria-hidden="true"></span>
+						<?php if ( $new_since > 0 ) : ?>
+							<span class="mms-bell-badge" aria-hidden="true"><?php echo esc_html( $bell_badge ); ?></span>
+						<?php endif; ?>
+						<span class="screen-reader-text"><?php echo esc_html( $bell_label ); ?></span>
+					</a>
 					<a class="mms-btn mms-btn-primary" href="<?php echo esc_url( admin_url( 'admin.php?page=' . MMS_Admin_Company::PAGE ) ); ?>">
 						<span class="dashicons dashicons-plus-alt2" aria-hidden="true"></span>
 						<?php esc_html_e( 'Add company', 'mms-membership' ); ?>

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.16.0
+- Add a **new registrations bell** to the MMS dashboard hero. It counts applications submitted since the current admin last opened the dashboard, shows the number in a gold badge (99+ above that), and links to the Company List. The last-seen time is stored per admin in user meta (`mms_dashboard_seen_at`) and refreshed on every dashboard view, so the badge reports registrations that arrived since the previous visit. Upgrade-linked applications are not counted as new companies.
+- DB version remains 0.17.0.
+
 ## 1.15.0
 - Add a **view counter** to the public member directory. Every company tile shows an eye icon with the number of times its detail page has been opened, and the detail page repeats the count beside the status pill. Counts increment server-side on each valid detail view (active or expired, non-archived members only) and are stored in the new `directory_views` column.
 - DB version **0.17.0** (adds `directory_views` to the application meta table).
