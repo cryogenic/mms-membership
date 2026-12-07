@@ -89,6 +89,10 @@ class MMS_Directory {
 			$mms_back_url = self::list_url( $base_url, $search, $page );
 
 			if ( $mms_member ) {
+				if ( self::record_view( (int) $mms_member['id'] ) ) {
+					$mms_member['directory_views'] = (int) $mms_member['directory_views'] + 1;
+				}
+
 				include MMS_MEMBERSHIP_DIR . 'templates/directory/detail.php';
 			} else {
 				include MMS_MEMBERSHIP_DIR . 'templates/directory/not-found.php';
@@ -150,7 +154,7 @@ class MMS_Directory {
 		$params[] = (int) $per_page;
 		$params[] = ( (int) $page - 1 ) * (int) $per_page;
 
-		$sql = "SELECT a.id, a.membership_no, a.status, a.started_at, a.expires_at, m.company_name
+		$sql = "SELECT a.id, a.membership_no, a.status, a.started_at, a.expires_at, m.company_name, m.directory_views
 			FROM {$application} a
 			INNER JOIN {$meta} m ON m.application_id = a.id
 			WHERE {$where}
@@ -177,7 +181,7 @@ class MMS_Directory {
 		$row = $wpdb->get_row( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			$wpdb->prepare(
 				"SELECT a.id, a.membership_no, a.status, a.started_at, a.expires_at,
-					m.company_name, m.company_reg_no, m.company_address, m.company_phone
+					m.company_name, m.company_reg_no, m.company_address, m.company_phone, m.directory_views
 				FROM {$application} a
 				INNER JOIN {$meta} m ON m.application_id = a.id
 				WHERE a.id = %d AND a.status IN (%s, %s) AND a.archived_at IS NULL",
@@ -189,6 +193,27 @@ class MMS_Directory {
 		);
 
 		return is_array( $row ) ? $row : null;
+	}
+
+	/**
+	 * Increment the public view counter for a member.
+	 *
+	 * @param int $member_id Application ID.
+	 * @return bool Whether the counter was incremented.
+	 */
+	public static function record_view( $member_id ) {
+		global $wpdb;
+
+		$meta = MMS_DB::table( MMS_DB::APPLICATION_META );
+
+		$updated = $wpdb->query( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare(
+				"UPDATE {$meta} SET directory_views = directory_views + 1 WHERE application_id = %d",
+				(int) $member_id
+			)
+		);
+
+		return 1 === (int) $updated;
 	}
 
 	/**

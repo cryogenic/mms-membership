@@ -58,6 +58,14 @@
 	color: rgba(255, 255, 255, 0.72);
 }
 
+.mms-admin-ui .mms-hero-logo {
+	display: block;
+	width: 300px;
+	max-width: 100%;
+	height: auto;
+	margin: 0 0 18px;
+}
+
 .mms-admin-ui .mms-hero h1 {
 	margin: 0;
 	padding: 0;
@@ -1023,6 +1031,11 @@
 
 	.mms-admin-ui .mms-hero h1 {
 		font-size: 24px;
+	}
+
+	.mms-admin-ui .mms-hero-logo {
+		width: 220px;
+		margin-bottom: 14px;
 	}
 
 	.mms-admin-ui .mms-company-table thead {
@@ -3639,4 +3652,86 @@ body.mms-modal-open {
 	width: 100%;
 	max-width: 320px;
 	margin: 0;
+}
+
+/* ---------- Plugin status ---------- */
+.mms-admin-ui .mms-plugin-status {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 14px;
+	margin: 0 0 18px;
+	padding: 14px 18px;
+	border: 1px solid var(--mms-line);
+	border-left: 4px solid var(--mms-teal);
+	border-radius: 10px;
+	background: #fff;
+	box-shadow: var(--mms-shadow);
+}
+
+.mms-admin-ui .mms-plugin-status.is-update {
+	border-left-color: var(--mms-gold);
+}
+
+.mms-admin-ui .mms-plugin-status-main {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+}
+
+.mms-admin-ui .mms-plugin-status-icon {
+	width: 40px;
+	height: 40px;
+	border-radius: 9px;
+	box-shadow: 0 1px 2px rgba(13, 43, 51, 0.18);
+}
+
+.mms-admin-ui .mms-plugin-status-label {
+	margin: 0 0 2px;
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--mms-muted);
+}
+
+.mms-admin-ui .mms-plugin-status-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+	margin: 0;
+	font-size: 14px;
+	color: var(--mms-ink);
+}
+
+.mms-admin-ui .mms-plugin-status-pill {
+	display: inline-flex;
+	align-items: center;
+	padding: 3px 10px;
+	border-radius: 999px;
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.03em;
+	background: #e8f3ee;
+	color: #1c6b4a;
+}
+
+.mms-admin-ui .mms-plugin-status-pill.is-update {
+	background: #fdf3d7;
+	color: #7a5a00;
+}
+
+.mms-admin-ui .mms-plugin-status-actions {
+	margin-left: auto;
+}
+
+.mms-admin-ui .mms-plugin-status-actions form {
+	margin: 0;
+}
+
+.mms-admin-ui .mms-plugin-status-note {
+	font-size: 12px;
+	color: var(--mms-muted);
 }

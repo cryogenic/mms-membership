@@ -1,0 +1,18 @@
+/*
+ * Branded icon for the MMS Membership row on Plugins → Installed Plugins.
+ *
+ * WordPress core does not render local icons for self-hosted plugins, so the
+ * icon is attached to the row title with a pseudo-element.
+ */
+
+#the-list tr[data-plugin="mms-membership/mms-membership.php"] .plugin-title strong::before {
+	content: "";
+	display: inline-block;
+	width: 48px;
+	height: 48px;
+	margin-right: 10px;
+	vertical-align: middle;
+	background: url("../images/mms-icon.png") center center / contain no-repeat;
+	border-radius: 10px;
+	box-shadow: 0 1px 2px rgba(13, 43, 51, 0.2);
+}

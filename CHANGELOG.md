@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.15.0
+- Add a **view counter** to the public member directory. Every company tile shows an eye icon with the number of times its detail page has been opened, and the detail page repeats the count beside the status pill. Counts increment server-side on each valid detail view (active or expired, non-archived members only) and are stored in the new `directory_views` column.
+- DB version **0.17.0** (adds `directory_views` to the application meta table).
+
+## 1.14.0
+- Add a **Plugin status** card to the MMS dashboard. It always shows the installed MMS Membership version and marks it **Up to date** or **Update available** with the new version. When an update is available, an **Update to {version}** button installs it directly from the dashboard (capability and nonce checked) and reloads the page with a success or failure notice, with no detour to the Plugins screen.
+- DB version remains 0.16.0.
+
+## 1.13.3
+- Add system branding. The MMS wordmark now appears in the dashboard hero, and the MMS emblem is shown as the plugin icon in **Plugins → Installed Plugins**, so the plugin is easier to spot in the list.
+- DB version remains 0.16.0.
+
 ## 1.13.2
 - Add **Companies without email** to **MMS → Member Accounts**. Companies that have a member record but no valid PIC or company email are listed with a per-row email field and a **Save emails & create accounts** button. Submitting saves the address to the PIC details (and to the company email when empty) and immediately creates or links the member account, without sending any email. Invalid addresses and emails owned by staff users are skipped, and every processed company gets the usual `member_account_created` / `member_account_linked` activity entry.
 - DB version remains 0.16.0.

@@ -15,6 +15,16 @@ if ( ! defined( 'ABSPATH' ) ) {
 class MMS_Admin {
 
 	/**
+	 * Admin-post action that installs an available MMS update from the dashboard.
+	 */
+	const ACTION_PLUGIN_UPDATE = 'mms_update_plugin';
+
+	/**
+	 * Nonce for the dashboard update action.
+	 */
+	const NONCE_PLUGIN_UPDATE = 'mms_update_plugin';
+
+	/**
 	 * Single instance.
 	 *
 	 * @var MMS_Admin|null
@@ -67,6 +77,7 @@ class MMS_Admin {
 
 		add_action( 'admin_menu', array( $this, 'register_menu' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
+		add_action( 'admin_post_' . self::ACTION_PLUGIN_UPDATE, array( $this, 'handle_plugin_update' ) );
 		add_action( 'admin_post_mms_save_settings', array( 'MMS_Settings', 'handle_save' ) );
 		add_action( 'wp_ajax_mms_preview_email', array( 'MMS_Settings', 'ajax_preview_email' ) );
 	}
@@ -194,6 +205,16 @@ class MMS_Admin {
 	 * @return void
 	 */
 	public function enqueue_assets( $hook ) {
+		if ( 'plugins.php' === $hook ) {
+			wp_enqueue_style(
+				'mms-plugin-icon',
+				MMS_MEMBERSHIP_URL . 'assets/css/mms-plugin-icon.css',
+				array(),
+				MMS_MEMBERSHIP_VERSION
+			);
+			return;
+		}
+
 		if ( ! in_array( $hook, $this->pages, true ) ) {
 			return;
 		}
@@ -266,6 +287,45 @@ class MMS_Admin {
 				'testLoading'    => __( 'Sending test email…', 'mms-membership' ),
 			)
 		);
+	}
+
+	/**
+	 * Install the available MMS update directly from the dashboard.
+	 *
+	 * @return void
+	 */
+	public function handle_plugin_update() {
+		if ( ! current_user_can( is_multisite() ? 'manage_network_plugins' : 'update_plugins' ) ) {
+			wp_die( esc_html__( 'You do not have permission to update plugins.', 'mms-membership' ), 403 );
+		}
+
+		check_admin_referer( self::NONCE_PLUGIN_UPDATE );
+
+		$plugin_file = plugin_basename( MMS_MEMBERSHIP_FILE );
+		$updates     = get_site_transient( 'update_plugins' );
+		$update      = is_object( $updates ) && isset( $updates->response[ $plugin_file ] ) ? $updates->response[ $plugin_file ] : null;
+		$has_update  = is_object( $update )
+			&& ! empty( $update->new_version )
+			&& version_compare( (string) $update->new_version, MMS_MEMBERSHIP_VERSION, '>' );
+
+		$redirect = add_query_arg( 'page', 'mms-membership', admin_url( 'admin.php' ) );
+
+		if ( ! $has_update ) {
+			wp_safe_redirect( add_query_arg( 'mms_msg', 'plugin_up_to_date', $redirect ) );
+			exit;
+		}
+
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/misc.php';
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+
+		$upgrader = new Plugin_Upgrader( new Automatic_Upgrader_Skin() );
+		$result   = $upgrader->upgrade( $plugin_file );
+		$message  = ( is_wp_error( $result ) || false === $result ) ? 'plugin_update_failed' : 'plugin_updated';
+
+		wp_safe_redirect( add_query_arg( 'mms_msg', $message, $redirect ) );
+		exit;
 	}
 
 	/**
@@ -430,7 +490,13 @@ class MMS_Admin {
 		<div class="wrap mms-wrap mms-admin-ui">
 			<div class="mms-hero">
 				<div>
-					<p class="mms-hero-eyebrow"><?php esc_html_e( 'MACM Membership', 'mms-membership' ); ?></p>
+					<img
+						class="mms-hero-logo"
+						src="<?php echo esc_url( MMS_MEMBERSHIP_URL . 'assets/images/mms-logo.png' ); ?>"
+						alt="<?php esc_attr_e( 'MMS — MACM Membership Management System', 'mms-membership' ); ?>"
+						width="300"
+						height="113"
+					/>
 					<h1><?php esc_html_e( 'Membership dashboard', 'mms-membership' ); ?></h1>
 					<p class="mms-hero-sub">
 						<?php
@@ -458,28 +524,84 @@ class MMS_Admin {
 				</div>
 			</div>
 
-			<?php if ( $has_update ) : ?>
-				<div class="notice notice-warning is-dismissible">
+			<?php
+			$mms_msg = isset( $_GET['mms_msg'] ) ? sanitize_key( wp_unslash( $_GET['mms_msg'] ) ) : '';
+
+			if ( 'plugin_updated' === $mms_msg ) :
+				?>
+				<div class="notice notice-success is-dismissible">
 					<p>
-						<strong><?php esc_html_e( 'New Update Available', 'mms-membership' ); ?></strong>
 						<?php
 						printf(
-							/* translators: 1: available plugin version, 2: installed plugin version */
-							esc_html__( 'MMS Membership %1$s is ready to install. You are running version %2$s.', 'mms-membership' ),
-							esc_html( (string) $plugin_update->new_version ),
+							/* translators: %s: installed plugin version */
+							esc_html__( 'MMS Membership was updated successfully. You are now running version %s.', 'mms-membership' ),
 							esc_html( MMS_MEMBERSHIP_VERSION )
 						);
 						?>
-						<?php if ( $can_update ) : ?>
-							<a class="button button-primary" href="<?php echo esc_url( is_multisite() ? network_admin_url( 'plugins.php?plugin_status=upgrade' ) : self_admin_url( 'plugins.php?plugin_status=upgrade' ) ); ?>">
-								<?php esc_html_e( 'Review and update', 'mms-membership' ); ?>
-							</a>
-						<?php else : ?>
-							<?php esc_html_e( 'Please contact your site administrator to update.', 'mms-membership' ); ?>
-						<?php endif; ?>
 					</p>
 				</div>
+			<?php elseif ( 'plugin_update_failed' === $mms_msg ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php esc_html_e( 'The MMS Membership update could not be completed. Please try again from the Plugins screen.', 'mms-membership' ); ?></p>
+				</div>
+			<?php elseif ( 'plugin_up_to_date' === $mms_msg ) : ?>
+				<div class="notice notice-info is-dismissible">
+					<p><?php esc_html_e( 'MMS Membership is already up to date.', 'mms-membership' ); ?></p>
+				</div>
 			<?php endif; ?>
+
+			<div class="mms-plugin-status<?php echo $has_update ? ' is-update' : ''; ?>">
+				<div class="mms-plugin-status-main">
+					<img class="mms-plugin-status-icon" src="<?php echo esc_url( MMS_MEMBERSHIP_URL . 'assets/images/mms-icon.png' ); ?>" alt="" width="40" height="40" />
+					<div>
+						<p class="mms-plugin-status-label"><?php esc_html_e( 'Plugin status', 'mms-membership' ); ?></p>
+						<p class="mms-plugin-status-meta">
+							<strong>
+								<?php
+								printf(
+									/* translators: %s: installed plugin version */
+									esc_html__( 'MMS Membership %s', 'mms-membership' ),
+									esc_html( MMS_MEMBERSHIP_VERSION )
+								);
+								?>
+							</strong>
+							<?php if ( $has_update ) : ?>
+								<span class="mms-plugin-status-pill is-update">
+									<?php
+									printf(
+										/* translators: %s: available plugin version */
+										esc_html__( 'Update available: %s', 'mms-membership' ),
+										esc_html( (string) $plugin_update->new_version )
+									);
+									?>
+								</span>
+							<?php else : ?>
+								<span class="mms-plugin-status-pill is-current"><?php esc_html_e( 'Up to date', 'mms-membership' ); ?></span>
+							<?php endif; ?>
+						</p>
+					</div>
+				</div>
+				<div class="mms-plugin-status-actions">
+					<?php if ( $has_update && $can_update ) : ?>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" onsubmit="return confirm('<?php echo esc_js( __( 'Update MMS Membership now? The dashboard will reload when finished.', 'mms-membership' ) ); ?>');">
+							<input type="hidden" name="action" value="<?php echo esc_attr( self::ACTION_PLUGIN_UPDATE ); ?>" />
+							<?php wp_nonce_field( self::NONCE_PLUGIN_UPDATE ); ?>
+							<button type="submit" class="mms-btn mms-btn-primary">
+								<span class="dashicons dashicons-update" aria-hidden="true"></span>
+								<?php
+								printf(
+									/* translators: %s: available plugin version */
+									esc_html__( 'Update to %s', 'mms-membership' ),
+									esc_html( (string) $plugin_update->new_version )
+								);
+								?>
+							</button>
+						</form>
+					<?php elseif ( $has_update ) : ?>
+						<span class="mms-plugin-status-note"><?php esc_html_e( 'Please contact your site administrator to update.', 'mms-membership' ); ?></span>
+					<?php endif; ?>
+				</div>
+			</div>
 
 			<div class="mms-stat-grid">
 				<?php

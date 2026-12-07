@@ -89,6 +89,7 @@ if ( $mms_total > 0 ) {
 				$mms_current     = MMS_Directory::is_current( $mms_row );
 				$mms_validity    = MMS_Directory::validity( $mms_row );
 				$mms_name        = '' !== (string) $mms_row['company_name'] ? $mms_row['company_name'] : __( 'Unnamed company', 'mms-membership' );
+				$mms_views       = max( 0, (int) $mms_row['directory_views'] );
 				$mms_detail_url  = add_query_arg( MMS_Directory::QUERY_ARG, (int) $mms_row['id'], $mms_current_url );
 				?>
 				<a class="mms-dir-tile" href="<?php echo esc_url( $mms_detail_url ); ?>">
@@ -103,7 +104,14 @@ if ( $mms_total > 0 ) {
 						<span class="mms-dir-tile-label"><?php esc_html_e( 'Validity', 'mms-membership' ); ?></span>
 						<span class="mms-dir-tile-value"><?php echo esc_html( '' !== $mms_validity ? $mms_validity : __( 'Dates not available', 'mms-membership' ) ); ?></span>
 					</span>
-					<span class="mms-dir-tile-cta"><?php esc_html_e( 'View details', 'mms-membership' ); ?> <span aria-hidden="true">→</span></span>
+					<span class="mms-dir-tile-foot">
+						<span class="mms-dir-tile-cta"><?php esc_html_e( 'View details', 'mms-membership' ); ?> <span aria-hidden="true">→</span></span>
+						<span class="mms-dir-views">
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+							<span class="mms-sr-only"><?php esc_html_e( 'Directory views:', 'mms-membership' ); ?></span>
+							<?php echo esc_html( number_format_i18n( $mms_views ) ); ?>
+						</span>
+					</span>
 				</a>
 			<?php endforeach; ?>
 		</div>

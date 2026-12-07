@@ -192,6 +192,7 @@ class MMS_Install {
 			pic_email varchar(190) NOT NULL DEFAULT '',
 			pic_phone varchar(40) NOT NULL DEFAULT '',
 			extra longtext NULL,
+			directory_views bigint(20) unsigned NOT NULL DEFAULT 0,
 			created_at datetime DEFAULT NULL,
 			updated_at datetime DEFAULT NULL,
 			PRIMARY KEY  (application_id),
