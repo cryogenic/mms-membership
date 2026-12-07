@@ -17,7 +17,90 @@ class MMS_Renewals {
 	const CRON_HOOK = 'mms_daily_expiry_check';
 	const LOCK_KEY  = 'mms_expiry_lock';
 
-	const REMINDER_DAYS = array( 0, 7, 14, 30 );
+	const REMINDER_DAYS     = array( 0, 7, 14, 30 );
+	const MANUAL_COOLDOWN   = 3600;
+	const MANUAL_TRANSIENT  = 'mms_manual_reminder_';
+
+	/**
+	 * Send one reminder on demand from the admin Renewals screen.
+	 *
+	 * Returns a status slug: sent, failed, paused, no_email, cooldown,
+	 * not_due or invalid. The global email guardrail always wins.
+	 *
+	 * @param int $application_id Application ID.
+	 * @return array{status:string,days:int,expired:bool}
+	 */
+	public static function send_manual( $application_id ) {
+		$application = MMS_Applications::get( (int) $application_id );
+		$result      = array(
+			'status'  => 'invalid',
+			'days'    => 0,
+			'expired' => false,
+		);
+
+		if ( ! $application ) {
+			return $result;
+		}
+
+		$status = (string) $application['status'];
+		if ( ! in_array( $status, array( MMS_Status::ACTIVE, MMS_Status::EXPIRED ), true ) || ! empty( $application['archived_at'] ) ) {
+			return $result;
+		}
+
+		if ( MMS_Emails::is_paused() ) {
+			$result['status'] = 'paused';
+			return $result;
+		}
+
+		$meta = MMS_Applications::get_meta( $application['id'] );
+		if ( ! self::contact_email( $meta ) ) {
+			$result['status'] = 'no_email';
+			return $result;
+		}
+
+		$cooldown_key = self::MANUAL_TRANSIENT . (int) $application['id'];
+		if ( get_transient( $cooldown_key ) ) {
+			$result['status'] = 'cooldown';
+			return $result;
+		}
+
+		$days    = self::days_left( $application['expires_at'] );
+		$expired = MMS_Status::EXPIRED === $status || ( null !== $days && $days < 0 );
+
+		if ( $expired ) {
+			$result['days']    = 0;
+			$result['expired'] = true;
+		} else {
+			if ( null === $days || $days > 30 ) {
+				$result['status'] = 'not_due';
+				return $result;
+			}
+
+			$result['days'] = (int) $days;
+		}
+
+		$threshold = $expired ? 0 : self::threshold_for( $result['days'] );
+		$sent      = self::send_notice( $application, $result['days'], (int) $threshold, $expired, 'manual' );
+
+		if ( $sent ) {
+			set_transient( $cooldown_key, 1, self::MANUAL_COOLDOWN );
+			$result['status'] = 'sent';
+		} else {
+			$result['status'] = 'failed';
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Whether a manual reminder was sent recently for an application.
+	 *
+	 * @param int $application_id Application ID.
+	 * @return bool
+	 */
+	public static function manual_cooldown_active( $application_id ) {
+		return (bool) get_transient( self::MANUAL_TRANSIENT . (int) $application_id );
+	}
 
 	/**
 	 * Register hooks.
@@ -274,13 +357,14 @@ class MMS_Renewals {
 	/**
 	 * Email a renewal reminder or an expiry notice.
 	 *
-	 * @param array $application Application row.
-	 * @param int   $days        Days until expiry (0 once expired).
-	 * @param int   $threshold   Reminder bucket.
-	 * @param bool  $expired     Whether the membership has just expired.
+	 * @param array  $application Application row.
+	 * @param int    $days        Days until expiry (0 once expired).
+	 * @param int    $threshold   Reminder bucket.
+	 * @param bool   $expired     Whether the membership has just expired.
+	 * @param string $context     'auto' (cron) or 'manual' (admin).
 	 * @return bool
 	 */
-	private static function send_notice( $application, $days, $threshold, $expired ) {
+	private static function send_notice( $application, $days, $threshold, $expired, $context = 'auto' ) {
 		$meta  = MMS_Applications::get_meta( $application['id'] );
 		$email = self::contact_email( $meta );
 		$no    = ! empty( $application['membership_no'] ) ? $application['membership_no'] : '';
@@ -295,50 +379,33 @@ class MMS_Renewals {
 		$renew_link = '<a href="' . esc_url( $portal ) . '" style="display:inline-block;padding:10px 20px;background:#0f4c5c;color:#fff;text-decoration:none;border-radius:4px;">' . esc_html__( 'Renew membership', 'mms-membership' ) . '</a>';
 
 		if ( $expired ) {
-			$subject = sprintf(
-				/* translators: %s: membership number */
-				__( 'MACM membership expired — %s', 'mms-membership' ),
-				$no
-			);
-			$heading = __( 'Your membership has expired', 'mms-membership' );
-			$intro   = sprintf(
-				/* translators: 1: company name, 2: expiry date */
-				esc_html__( 'The MACM membership for %1$s expired on %2$s. Renew now to restore your membership benefits and receive an updated certificate.', 'mms-membership' ),
-				esc_html( $company ),
-				esc_html( $expiry )
-			);
+			$heading   = __( 'Your membership has expired', 'mms-membership' );
+			$days_text = '';
 		} elseif ( 0 === $days ) {
-			$subject = sprintf(
-				/* translators: %s: membership number */
-				__( 'MACM membership expires today — %s', 'mms-membership' ),
-				$no
-			);
-			$heading = __( 'Your membership expires today', 'mms-membership' );
-			$intro   = sprintf(
-				/* translators: 1: company name, 2: expiry date */
-				esc_html__( 'The MACM membership for %1$s expires today (%2$s). Renew now to avoid any interruption.', 'mms-membership' ),
-				esc_html( $company ),
-				esc_html( $expiry )
-			);
+			$heading   = __( 'Your membership expires today', 'mms-membership' );
+			$days_text = __( 'today', 'mms-membership' );
 		} else {
-			$subject = sprintf(
-				/* translators: 1: membership number, 2: days */
-				__( 'MACM membership expires in %2$d days — %1$s', 'mms-membership' ),
-				$no,
-				(int) $days
-			);
 			$heading = __( 'Membership renewal reminder', 'mms-membership' );
-			$intro   = sprintf(
-				/* translators: 1: company name, 2: days, 3: expiry date */
-				esc_html__( 'The MACM membership for %1$s expires in %2$d days, on %3$s. Renew before the expiry date to keep your membership active.', 'mms-membership' ),
-				esc_html( $company ),
-				(int) $days,
-				esc_html( $expiry )
-			);
+			/* translators: %d: days until expiry */
+			$days_text = sprintf( __( 'in %d days', 'mms-membership' ), (int) $days );
 		}
 
 		$type       = MMS_Membership_Types::get_type( $application['membership_type'] );
 		$type_label = $type ? $type['label'] : $application['membership_type'];
+
+		$template = $expired ? 'renewal_expired' : 'renewal_reminder';
+		$args     = array(
+			'name'            => isset( $meta['pic_name'] ) && '' !== $meta['pic_name'] ? $meta['pic_name'] : $company,
+			'company_name'    => $company,
+			'reference'       => isset( $application['reference'] ) ? $application['reference'] : '',
+			'membership_type' => $type_label,
+			'membership_no'   => $no,
+			'expiry_date'     => $expiry,
+			'days_left'       => (string) (int) $days,
+			'days_text'       => $days_text,
+		);
+
+		$subject = MMS_Emails::subject( $template, $args );
 
 		$rows = array(
 			__( 'Membership number', 'mms-membership' ) => $no,
@@ -354,20 +421,32 @@ class MMS_Renewals {
 
 		$body = '<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1d2327;">'
 			. '<h2 style="color:#0f4c5c;">' . esc_html( $heading ) . '</h2>'
-			. '<p>' . $intro . '</p>'
+			. '<div style="margin:0 0 16px;font-size:15px;line-height:1.55;">' . MMS_Emails::body( $template, $args ) . '</div>'
 			. '<table style="width:100%;border-collapse:collapse;font-size:14px;margin:16px 0;">' . $table . '</table>'
 			. '<p>' . $renew_link . '</p>'
 			. '<p style="font-size:13px;color:#646970;">' . esc_html__( 'You can renew from the member dashboard. If you have already renewed, please ignore this message.', 'mms-membership' ) . '</p>'
 			. '</div>';
 
 		$sent = wp_mail( $email, $subject, $body, array( 'Content-Type: text/html; charset=UTF-8' ) );
-		$log  = 'expiry_reminder_' . (int) $threshold;
+		$manual = 'manual' === $context;
+		$log    = $manual ? 'renewal_reminder_manual' : 'expiry_reminder_' . (int) $threshold;
 
 		if ( $sent ) {
-			MMS_Applications::log(
-				$application['id'],
-				$log,
-				$expired
+			if ( $manual ) {
+				$details = $expired
+					? sprintf(
+						/* translators: %s: recipient email */
+						__( 'Manual expiry reminder sent to %s.', 'mms-membership' ),
+						$email
+					)
+					: sprintf(
+						/* translators: 1: days, 2: recipient email */
+						__( 'Manual %1$d-day renewal reminder sent to %2$s.', 'mms-membership' ),
+						(int) $days,
+						$email
+					);
+			} else {
+				$details = $expired
 					? sprintf(
 						/* translators: %s: recipient email */
 						__( 'Expiry notice sent to %s.', 'mms-membership' ),
@@ -378,8 +457,10 @@ class MMS_Renewals {
 						__( '%1$d-day renewal reminder sent to %2$s.', 'mms-membership' ),
 						(int) $days,
 						$email
-					)
-			);
+					);
+			}
+
+			MMS_Applications::log( $application['id'], $log, $details );
 		} else {
 			MMS_Applications::log(
 				$application['id'],

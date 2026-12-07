@@ -20,6 +20,7 @@ class MMS_Members {
 	const META_ACTIVE_APPLICATION = '_mms_active_application';
 	const META_SETPW_HASH         = '_mms_setpw_hash';
 	const META_SETPW_EXPIRES      = '_mms_setpw_expires';
+	const META_SETPW_JOB          = '_mms_setpw_job';
 
 	/**
 	 * Set-password links are valid for 72 hours.
@@ -169,13 +170,27 @@ class MMS_Members {
 	 * Issue a new one-time set-password token (replaces any previous one).
 	 *
 	 * @param int $user_id User ID.
+	 * @param int $job_id Queue job ID, or 0 for an immediate link.
 	 * @return string Plain token for the URL.
 	 */
-	public static function issue_set_password_token( $user_id ) {
+	public static function issue_set_password_token( $user_id, $job_id = 0 ) {
+		$user_id = (int) $user_id;
+		$job_id  = (int) $job_id;
+
+		if ( $job_id ) {
+			$job = MMS_Password_Reset_Queue::get( $job_id );
+			if ( ! $job || (int) $job['user_id'] !== $user_id || 'processing' !== $job['status'] ) {
+				return '';
+			}
+		} elseif ( class_exists( 'MMS_Password_Reset_Queue' ) ) {
+			MMS_Password_Reset_Queue::cancel_for_user( $user_id, 'newer_link' );
+		}
+
 		$token = bin2hex( random_bytes( 24 ) );
 
 		update_user_meta( $user_id, self::META_SETPW_HASH, self::hash_token( $token ) );
 		update_user_meta( $user_id, self::META_SETPW_EXPIRES, time() + self::SETPW_TTL );
+		update_user_meta( $user_id, self::META_SETPW_JOB, $job_id );
 
 		return $token;
 	}
@@ -195,8 +210,8 @@ class MMS_Members {
 
 		return add_query_arg(
 			array(
-				'mms_key'   => rawurlencode( $token ),
-				'mms_login' => $user ? rawurlencode( $user->user_login ) : '',
+				'mms_key'   => $token,
+				'mms_login' => $user ? $user->user_login : '',
 			),
 			$base
 		);
@@ -211,9 +226,9 @@ class MMS_Members {
 	 */
 	public static function verify_link( $login, $key ) {
 		$login = trim( (string) $login );
-		$key   = preg_replace( '/[^a-f0-9]/i', '', (string) $key );
+		$key   = (string) $key;
 
-		if ( '' === $login || strlen( $key ) < 32 ) {
+		if ( '' === $login || ! preg_match( '/^[a-f0-9]{48}$/i', $key ) ) {
 			return new WP_Error( 'mms_invalid_key', __( 'This link is not valid.', 'mms-membership' ) );
 		}
 
@@ -224,6 +239,14 @@ class MMS_Members {
 
 		$hash    = (string) get_user_meta( $user->ID, self::META_SETPW_HASH, true );
 		$expires = (int) get_user_meta( $user->ID, self::META_SETPW_EXPIRES, true );
+		$job_id  = (int) get_user_meta( $user->ID, self::META_SETPW_JOB, true );
+
+		if ( $job_id && class_exists( 'MMS_Password_Reset_Queue' ) ) {
+			$job = MMS_Password_Reset_Queue::get( $job_id );
+			if ( ! $job || (int) $job['user_id'] !== $user->ID || ! in_array( $job['status'], array( 'processing', 'sent' ), true ) ) {
+				return new WP_Error( 'mms_invalid_key', __( 'This link is no longer active. Please use the most recent reset email or contact MACM.', 'mms-membership' ) );
+			}
+		}
 
 		if ( '' === $hash || ! $expires || ! hash_equals( $hash, self::hash_token( $key ) ) ) {
 			return new WP_Error( 'mms_invalid_key', __( 'This link is not valid. Please use the link from the most recent email we sent you.', 'mms-membership' ) );
@@ -232,6 +255,34 @@ class MMS_Members {
 		if ( time() > $expires ) {
 			return new WP_Error( 'mms_expired_key', __( 'This link has expired. Please contact MACM for a new link.', 'mms-membership' ) );
 		}
+
+		return $user;
+	}
+
+	/**
+	 * Atomically burn a valid token before the password is changed.
+	 *
+	 * @param string $login User login.
+	 * @param string $key Plain token.
+	 * @return WP_User|WP_Error
+	 */
+	public static function consume_token( $login, $key ) {
+		$user = self::verify_link( $login, $key );
+		if ( is_wp_error( $user ) ) {
+			return $user;
+		}
+
+		$hash    = (string) get_user_meta( $user->ID, self::META_SETPW_HASH, true );
+		$expires = (string) get_user_meta( $user->ID, self::META_SETPW_EXPIRES, true );
+		$job_id  = (string) get_user_meta( $user->ID, self::META_SETPW_JOB, true );
+
+		$removed = delete_metadata( 'user', $user->ID, self::META_SETPW_HASH, $hash, false );
+		if ( ! $removed ) {
+			return new WP_Error( 'mms_invalid_key', __( 'This link has already been used. Please request a new one.', 'mms-membership' ) );
+		}
+
+		delete_metadata( 'user', $user->ID, self::META_SETPW_EXPIRES, $expires, false );
+		delete_metadata( 'user', $user->ID, self::META_SETPW_JOB, $job_id, false );
 
 		return $user;
 	}
@@ -264,6 +315,10 @@ class MMS_Members {
 		wp_set_password( $password, $user->ID );
 		self::clear_token( $user->ID );
 
+		if ( class_exists( 'MMS_Password_Reset_Queue' ) ) {
+			MMS_Password_Reset_Queue::cancel_for_user( $user->ID, 'admin_reset' );
+		}
+
 		if ( class_exists( 'WP_Session_Tokens' ) ) {
 			WP_Session_Tokens::get_instance( $user->ID )->destroy_all();
 		}
@@ -279,6 +334,14 @@ class MMS_Members {
 	public static function set_password( $user, $password ) {
 		wp_set_password( $password, $user->ID );
 		self::clear_token( $user->ID );
+
+		if ( class_exists( 'MMS_Password_Reset_Queue' ) ) {
+			MMS_Password_Reset_Queue::cancel_for_user( $user->ID, 'password_set' );
+		}
+
+		if ( class_exists( 'WP_Session_Tokens' ) ) {
+			WP_Session_Tokens::get_instance( $user->ID )->destroy_all();
+		}
 
 		$application_id = (int) get_user_meta( $user->ID, self::META_APPLICATION, true );
 		if ( $application_id ) {
@@ -389,9 +452,44 @@ class MMS_Members {
 	 * @param int $user_id User ID.
 	 * @return void
 	 */
-	public static function clear_token( $user_id ) {
+	public static function clear_token( $user_id, $job_id = 0 ) {
+		$user_id = (int) $user_id;
+		$job_id  = (int) $job_id;
+
+		if ( $job_id ) {
+			$current = (int) get_user_meta( $user_id, self::META_SETPW_JOB, true );
+			if ( $current !== $job_id ) {
+				return;
+			}
+		}
+
 		delete_user_meta( $user_id, self::META_SETPW_HASH );
 		delete_user_meta( $user_id, self::META_SETPW_EXPIRES );
+		delete_user_meta( $user_id, self::META_SETPW_JOB );
+	}
+
+	public static function is_staff_account( $user ) {
+		if ( ! $user instanceof WP_User ) {
+			return true;
+		}
+
+		$capabilities = array(
+			'manage_options',
+			'edit_users',
+			'manage_network_plugins',
+			'mms_review_application',
+			'mms_manage_members',
+			'mms_manage_settings',
+			'mms_manage_bulk_email',
+		);
+
+		foreach ( $capabilities as $capability ) {
+			if ( user_can( $user, $capability ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

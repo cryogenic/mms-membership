@@ -113,11 +113,22 @@ class MMS_Admin_Logs {
 			'email_sent'                 => __( 'Email sent', 'mms-membership' ),
 			'email_failed'               => __( 'Email failed', 'mms-membership' ),
 			'membership_expired'         => __( 'Membership expired', 'mms-membership' ),
+			'membership_imported'        => __( 'Membership imported', 'mms-membership' ),
 			'renewal_reminder'           => __( 'Renewal reminder sent', 'mms-membership' ),
+			'renewal_reminder_manual'    => __( 'Manual renewal reminder sent', 'mms-membership' ),
+			'application_deleted'        => __( 'Draft application deleted', 'mms-membership' ),
 			'member_account_created'     => __( 'Member account created', 'mms-membership' ),
+			'member_account_linked'      => __( 'Member account linked', 'mms-membership' ),
 			'member_account_updated'     => __( 'Member account updated', 'mms-membership' ),
+			'member_profile_updated'     => __( 'Member company details updated', 'mms-membership' ),
 			'password_set'               => __( 'Member set password', 'mms-membership' ),
 			'password_reset_by_admin'    => __( 'Password reset by admin', 'mms-membership' ),
+			'password_reset_queued'       => __( 'Password reset email queued', 'mms-membership' ),
+			'password_reset_retry'        => __( 'Password reset email retry scheduled', 'mms-membership' ),
+			'password_reset_sent'         => __( 'Password reset email sent', 'mms-membership' ),
+			'password_reset_failed'       => __( 'Password reset email attempt failed', 'mms-membership' ),
+			'password_reset_dead'         => __( 'Password reset email failed permanently', 'mms-membership' ),
+			'password_reset_cancelled'    => __( 'Password reset email cancelled', 'mms-membership' ),
 		);
 	}
 
@@ -176,7 +187,7 @@ class MMS_Admin_Logs {
 			return 'ok';
 		}
 
-		if ( 'email_failed' === $action || 'rejected' === $action ) {
+		if ( 'email_failed' === $action || 'rejected' === $action || 'application_deleted' === $action ) {
 			return 'danger';
 		}
 

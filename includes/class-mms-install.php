@@ -34,6 +34,14 @@ class MMS_Install {
 			MMS_Renewals::schedule();
 		}
 
+		if ( class_exists( 'MMS_Password_Reset_Queue' ) ) {
+			MMS_Password_Reset_Queue::schedule();
+		}
+
+		if ( class_exists( 'MMS_Bulk_Email_Queue' ) ) {
+			MMS_Bulk_Email_Queue::schedule();
+		}
+
 		update_option( self::DB_VERSION_OPTION, MMS_DB_VERSION, false );
 	}
 
@@ -45,6 +53,14 @@ class MMS_Install {
 	public static function deactivate() {
 		if ( class_exists( 'MMS_Renewals' ) ) {
 			MMS_Renewals::unschedule();
+		}
+
+		if ( class_exists( 'MMS_Password_Reset_Queue' ) ) {
+			MMS_Password_Reset_Queue::unschedule();
+		}
+
+		if ( class_exists( 'MMS_Bulk_Email_Queue' ) ) {
+			MMS_Bulk_Email_Queue::unschedule();
 		}
 
 		flush_rewrite_rules();
@@ -105,7 +121,7 @@ class MMS_Install {
 	}
 
 	/**
-	 * Cipta / kemas kini 5 jadual MMS menggunakan dbDelta().
+	 * Cipta / kemas kini jadual MMS menggunakan dbDelta().
 	 *
 	 * @return void
 	 */
@@ -120,6 +136,9 @@ class MMS_Install {
 		$document        = MMS_DB::table( MMS_DB::DOCUMENT );
 		$payment         = MMS_DB::table( MMS_DB::PAYMENT );
 		$activity        = MMS_DB::table( MMS_DB::ACTIVITY_LOG );
+		$reset_queue     = MMS_DB::table( MMS_DB::PASSWORD_RESET_QUEUE );
+		$bulk_campaigns  = MMS_DB::table( MMS_DB::BULK_EMAIL_CAMPAIGNS );
+		$bulk_recipients = MMS_DB::table( MMS_DB::BULK_EMAIL_RECIPIENTS );
 
 		$sql = array();
 
@@ -139,6 +158,9 @@ class MMS_Install {
 			certificate_no varchar(50) NOT NULL DEFAULT '',
 			started_at datetime DEFAULT NULL,
 			expires_at datetime DEFAULT NULL,
+			archived_at datetime DEFAULT NULL,
+			archived_by bigint(20) unsigned NOT NULL DEFAULT 0,
+			previous_application_id bigint(20) unsigned NOT NULL DEFAULT 0,
 			created_at datetime DEFAULT NULL,
 			updated_at datetime DEFAULT NULL,
 			PRIMARY KEY  (id),
@@ -150,6 +172,8 @@ class MMS_Install {
 			KEY member_user_id (member_user_id),
 			KEY membership_type (membership_type),
 			KEY expires_at (expires_at),
+			KEY archived_at (archived_at),
+			KEY previous_application_id (previous_application_id),
 			KEY created_at (created_at)
 		) {$charset_collate};";
 
@@ -199,6 +223,9 @@ class MMS_Install {
 			application_id bigint(20) unsigned NOT NULL DEFAULT 0,
 			invoice_no varchar(50) NOT NULL DEFAULT '',
 			amount decimal(10,2) NOT NULL DEFAULT 0.00,
+			base_amount decimal(10,2) DEFAULT NULL,
+			transaction_fee decimal(10,2) NOT NULL DEFAULT 0.00,
+			fee_bearer varchar(10) NOT NULL DEFAULT '',
 			currency char(3) NOT NULL DEFAULT 'MYR',
 			status varchar(20) NOT NULL DEFAULT 'pending',
 			kind varchar(20) NOT NULL DEFAULT 'initial',
@@ -217,7 +244,9 @@ class MMS_Install {
 			KEY application_id (application_id),
 			KEY status (status),
 			KEY kind (kind),
-			KEY provider_ref (provider_ref)
+			KEY provider_ref (provider_ref),
+			KEY paid_at (paid_at),
+			KEY created_at (created_at)
 		) {$charset_collate};";
 
 		$sql[] = "CREATE TABLE {$activity} (
@@ -234,9 +263,98 @@ class MMS_Install {
 			KEY created_at (created_at)
 		) {$charset_collate};";
 
+		$sql[] = "CREATE TABLE {$reset_queue} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			job_key varchar(64) NOT NULL,
+			active_user_id bigint(20) unsigned DEFAULT NULL,
+			user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+			application_id bigint(20) unsigned NOT NULL DEFAULT 0,
+			requested_by bigint(20) unsigned NOT NULL DEFAULT 0,
+			source varchar(20) NOT NULL DEFAULT 'admin',
+			status varchar(20) NOT NULL DEFAULT 'queued',
+			attempts smallint(5) unsigned NOT NULL DEFAULT 0,
+			max_attempts smallint(5) unsigned NOT NULL DEFAULT 5,
+			available_at datetime DEFAULT NULL,
+			lease_until datetime DEFAULT NULL,
+			cooldown_until datetime DEFAULT NULL,
+			last_error_code varchar(50) NOT NULL DEFAULT '',
+			last_error_message text NULL,
+			token_expires_at datetime DEFAULT NULL,
+			sent_at datetime DEFAULT NULL,
+			finished_at datetime DEFAULT NULL,
+			created_at datetime DEFAULT NULL,
+			updated_at datetime DEFAULT NULL,
+			PRIMARY KEY  (id),
+			UNIQUE KEY job_key (job_key),
+			UNIQUE KEY active_user_id (active_user_id),
+			KEY user_id (user_id),
+			KEY application_id (application_id),
+			KEY status_available (status, available_at),
+			KEY lease_until (lease_until),
+			KEY sent_at (sent_at)
+		) {$charset_collate};";
+
+		$sql[] = "CREATE TABLE {$bulk_campaigns} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			campaign_key varchar(64) NOT NULL,
+			subject varchar(255) NOT NULL DEFAULT '',
+			body longtext NULL,
+			sender_email varchar(190) NOT NULL DEFAULT '',
+			reply_to_email varchar(190) NOT NULL DEFAULT '',
+			audience longtext NULL,
+			status varchar(20) NOT NULL DEFAULT 'draft',
+			created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+			updated_by bigint(20) unsigned NOT NULL DEFAULT 0,
+			total_recipients int(10) unsigned NOT NULL DEFAULT 0,
+			queued_at datetime DEFAULT NULL,
+			finished_at datetime DEFAULT NULL,
+			created_at datetime DEFAULT NULL,
+			updated_at datetime DEFAULT NULL,
+			PRIMARY KEY  (id),
+			UNIQUE KEY campaign_key (campaign_key),
+			KEY status (status),
+			KEY created_at (created_at)
+		) {$charset_collate};";
+
+		$sql[] = "CREATE TABLE {$bulk_recipients} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			campaign_id bigint(20) unsigned NOT NULL DEFAULT 0,
+			job_key varchar(64) NOT NULL,
+			is_test tinyint(1) unsigned NOT NULL DEFAULT 0,
+			user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+			email varchar(190) NOT NULL DEFAULT '',
+			name varchar(190) NOT NULL DEFAULT '',
+			company_name varchar(255) NOT NULL DEFAULT '',
+			reference varchar(32) NOT NULL DEFAULT '',
+			context longtext NULL,
+			status varchar(20) NOT NULL DEFAULT 'queued',
+			attempts smallint(5) unsigned NOT NULL DEFAULT 0,
+			max_attempts smallint(5) unsigned NOT NULL DEFAULT 5,
+			available_at datetime DEFAULT NULL,
+			lease_until datetime DEFAULT NULL,
+			last_error_code varchar(50) NOT NULL DEFAULT '',
+			last_error_message text NULL,
+			provider_message_id varchar(190) NOT NULL DEFAULT '',
+			sent_at datetime DEFAULT NULL,
+			finished_at datetime DEFAULT NULL,
+			created_at datetime DEFAULT NULL,
+			updated_at datetime DEFAULT NULL,
+			PRIMARY KEY  (id),
+			UNIQUE KEY job_key (job_key),
+			KEY campaign_id (campaign_id),
+			KEY campaign_status (campaign_id, status),
+			KEY email (email),
+			KEY status_available (status, available_at),
+			KEY lease_until (lease_until),
+			KEY sent_at (sent_at),
+			KEY is_test (is_test)
+		) {$charset_collate};";
+
 		foreach ( $sql as $statement ) {
 			dbDelta( $statement );
 		}
+
+		$wpdb->query( "UPDATE {$payment} SET base_amount = amount WHERE base_amount IS NULL" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 	}
 
 	/**
@@ -270,6 +388,7 @@ class MMS_Install {
 			$admin->add_cap( 'mms_review_application' );
 			$admin->add_cap( 'mms_manage_members' );
 			$admin->add_cap( 'mms_manage_settings' );
+			$admin->add_cap( 'mms_manage_bulk_email' );
 		}
 	}
 
@@ -415,7 +534,18 @@ class MMS_Install {
 				'mode'          => 'sandbox',
 				'category_code' => '',
 				'secret_key'    => '',
+				'fee_bearer'    => 'macm',
 			);
+		}
+		if ( empty( $settings['bulk_email'] ) ) {
+			$settings['bulk_email'] = array(
+				'sender_email'  => 'webadmin@macm.my',
+				'reply_to_email' => 'admin@macm.my',
+			);
+		}
+
+		if ( ! isset( $settings['ai_chat'] ) || ! is_array( $settings['ai_chat'] ) ) {
+			$settings['ai_chat'] = class_exists( 'MMS_AI_Chat' ) ? MMS_AI_Chat::defaults() : array();
 		}
 
 		update_option( 'mms_settings', $settings, false );

@@ -24,8 +24,11 @@ class MMS_Payments {
 
 	const KIND_INITIAL = 'initial';
 	const KIND_RENEWAL = 'renewal';
+	const KIND_UPGRADE = 'upgrade';
 
 	const RENEWAL_WINDOW_DAYS = 30;
+
+	const TRANSACTION_FEE = 1.00;
 
 	/**
 	 * Gateway settings with defaults.
@@ -44,9 +47,68 @@ class MMS_Payments {
 				'mode'          => 'sandbox',
 				'category_code' => '',
 				'secret_key'    => '',
+				'fee_bearer'    => 'macm',
 			),
 			$payment
 		);
+	}
+
+	/**
+	 * Itemised checkout amount, using the invoice snapshot when one exists.
+	 *
+	 * @param float       $membership_fee Membership amount in RM.
+	 * @param string      $currency       Currency code.
+	 * @param array|null  $payment        Optional stored payment row.
+	 * @return array<string,float|string>
+	 */
+	public static function checkout_breakdown( $membership_fee, $currency = 'MYR', $payment = null ) {
+		$base = round( max( 0, (float) $membership_fee ), 2 );
+
+		if ( is_array( $payment ) && null !== $payment['base_amount'] ) {
+			$base   = round( max( 0, (float) $payment['base_amount'] ), 2 );
+			$fee    = round( max( 0, (float) $payment['transaction_fee'] ), 2 );
+			$bearer = isset( $payment['fee_bearer'] ) ? (string) $payment['fee_bearer'] : '';
+
+			return array(
+				'base_amount' => $base,
+				'transaction_fee' => $fee,
+				'total' => round( $base + $fee, 2 ),
+				'fee_bearer' => $bearer,
+				'currency' => $payment['currency'],
+			);
+		}
+
+		if ( is_array( $payment ) ) {
+			return array(
+				'base_amount' => round( (float) $payment['amount'], 2 ),
+				'transaction_fee' => 0.0,
+				'total' => round( (float) $payment['amount'], 2 ),
+				'fee_bearer' => '',
+				'currency' => $payment['currency'],
+			);
+		}
+
+		$bearer = self::settings()['fee_bearer'];
+		$bearer = 'member' === $bearer ? 'member' : 'macm';
+		$fee    = 'member' === $bearer && 'MYR' === strtoupper( $currency ) ? self::TRANSACTION_FEE : 0.0;
+
+		return array(
+			'base_amount' => $base,
+			'transaction_fee' => $fee,
+			'total' => round( $base + $fee, 2 ),
+			'fee_bearer' => $bearer,
+			'currency' => strtoupper( $currency ),
+		);
+	}
+
+	/**
+	 * Stored payment amount split for invoices, receipts and reports.
+	 *
+	 * @param array $payment Payment row.
+	 * @return array<string,float|string>
+	 */
+	public static function payment_breakdown( $payment ) {
+		return self::checkout_breakdown( 0, isset( $payment['currency'] ) ? $payment['currency'] : 'MYR', $payment );
 	}
 
 	/**
@@ -188,7 +250,7 @@ class MMS_Payments {
 		$pending = self::latest_pending( $application['id'], $kind );
 		if ( $pending ) {
 			$created = $pending['created_at'] ? strtotime( $pending['created_at'] ) : 0;
-			if ( $created && ( time() - $created ) < 6 * DAY_IN_SECONDS ) {
+			if ( $created && ( time() - $created ) < 6 * DAY_IN_SECONDS && '' !== (string) $pending['provider_ref'] ) {
 				return array(
 					'billcode'   => $pending['provider_ref'],
 					'url'        => self::bill_url( $pending['provider_ref'] ),
@@ -198,13 +260,15 @@ class MMS_Payments {
 			}
 		}
 
-		$settings    = self::settings();
-		$reference   = '' !== (string) $application['reference'] ? $application['reference'] : 'APP-' . (int) $application['id'];
-		$invoice_row = self::pending_invoice( $application['id'], $kind, true );
-		$amount_rm   = $invoice_row ? (float) $invoice_row['amount'] : round( (float) $type['fee'], 2 );
-		$currency    = $invoice_row ? $invoice_row['currency'] : ( isset( $type['currency'] ) ? $type['currency'] : 'MYR' );
-		$amount      = round( $amount_rm * 100 );
-		$invoice     = $invoice_row ? $invoice_row['invoice_no'] : self::next_invoice_no( $application );
+		$settings     = self::settings();
+		$reference    = '' !== (string) $application['reference'] ? $application['reference'] : 'APP-' . (int) $application['id'];
+		$invoice_row  = self::pending_invoice( $application['id'], $kind, true );
+		$invoice_fee  = $invoice_row ? (float) $invoice_row['amount'] : round( (float) $type['fee'], 2 );
+		$currency     = $invoice_row ? $invoice_row['currency'] : ( isset( $type['currency'] ) ? $type['currency'] : 'MYR' );
+		$pricing      = self::checkout_breakdown( $invoice_fee, $currency, $invoice_row );
+		$amount_rm    = (float) $pricing['total'];
+		$amount       = round( $amount_rm * 100 );
+		$invoice      = $invoice_row ? $invoice_row['invoice_no'] : self::next_invoice_no( $application );
 
 		$payload = array(
 			'userSecretKey'           => $settings['secret_key'],
@@ -286,12 +350,16 @@ class MMS_Payments {
 			$wpdb->update(
 				MMS_DB::table( MMS_DB::PAYMENT ),
 				array(
-					'provider'     => self::PROVIDER,
-					'provider_ref' => $code,
-					'updated_at'   => $now,
+					'provider'        => self::PROVIDER,
+					'provider_ref'    => $code,
+					'amount'          => $amount_rm,
+					'base_amount'     => (float) $pricing['base_amount'],
+					'transaction_fee' => (float) $pricing['transaction_fee'],
+					'fee_bearer'      => $pricing['fee_bearer'],
+					'updated_at'      => $now,
 				),
 				array( 'id' => (int) $invoice_row['id'] ),
-				array( '%s', '%s', '%s' ),
+				array( '%s', '%s', '%f', '%f', '%f', '%s', '%s' ),
 				array( '%d' )
 			);
 			$payment_id = (int) $invoice_row['id'];
@@ -299,18 +367,21 @@ class MMS_Payments {
 			$wpdb->insert(
 				MMS_DB::table( MMS_DB::PAYMENT ),
 				array(
-					'application_id' => (int) $application['id'],
-					'invoice_no'     => $invoice,
-					'amount'         => $amount_rm,
-					'currency'       => $currency,
-					'status'         => 'pending',
-					'kind'           => $kind,
-					'provider'       => self::PROVIDER,
-					'provider_ref'   => $code,
-					'created_at'     => $now,
-					'updated_at'     => $now,
+					'application_id'  => (int) $application['id'],
+					'invoice_no'      => $invoice,
+					'amount'          => $amount_rm,
+					'base_amount'     => (float) $pricing['base_amount'],
+					'transaction_fee' => (float) $pricing['transaction_fee'],
+					'fee_bearer'      => $pricing['fee_bearer'],
+					'currency'        => $currency,
+					'status'          => 'pending',
+					'kind'            => $kind,
+					'provider'        => self::PROVIDER,
+					'provider_ref'    => $code,
+					'created_at'      => $now,
+					'updated_at'      => $now,
 				),
-				array( '%d', '%s', '%f', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
+				array( '%d', '%s', '%f', '%f', '%f', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
 			);
 
 			$payment_id = (int) $wpdb->insert_id;
@@ -672,9 +743,72 @@ class MMS_Payments {
 				)
 		);
 
+		if ( self::KIND_UPGRADE === $kind && ! empty( $application['previous_application_id'] ) ) {
+			self::complete_upgrade( $application, $number );
+		}
+
 		self::send_receipt( $application, $type, $payment, $number, $start, $expires, $is_renewal );
 
 		return true;
+	}
+
+	/**
+	 * Finish a membership type change: supersede the replaced record and log it.
+	 *
+	 * @param array  $application Activated (new) application row.
+	 * @param string $number      New membership number.
+	 * @return void
+	 */
+	private static function complete_upgrade( $application, $number ) {
+		global $wpdb;
+
+		$previous_id = (int) $application['previous_application_id'];
+		$previous    = MMS_Applications::get( $previous_id );
+
+		$new_type = MMS_Membership_Types::get_type( (string) $application['membership_type'] );
+		$new_label = $new_type ? $new_type['label'] : (string) $application['membership_type'];
+		$old_label = '';
+
+		if ( $previous ) {
+			$old_type  = MMS_Membership_Types::get_type( (string) $previous['membership_type'] );
+			$old_label = $old_type ? $old_type['label'] : (string) $previous['membership_type'];
+
+			if ( MMS_Status::ACTIVE === $previous['status'] ) {
+				$wpdb->update(
+					MMS_DB::table( MMS_DB::APPLICATION ),
+					array(
+						'status'     => MMS_Status::SUPERSEDED,
+						'updated_at' => current_time( 'mysql' ),
+					),
+					array( 'id' => $previous_id ),
+					array( '%s', '%s' ),
+					array( '%d' )
+				);
+
+				MMS_Applications::log(
+					$previous_id,
+					'membership_superseded',
+					sprintf(
+						/* translators: 1: new application reference, 2: new membership number */
+						__( 'Membership replaced by application %1$s (membership %2$s).', 'mms-membership' ),
+						'' !== (string) $application['reference'] ? $application['reference'] : '#' . (int) $application['id'],
+						$number
+					)
+				);
+			}
+		}
+
+		MMS_Applications::log(
+			(int) $application['id'],
+			'membership_type_upgraded',
+			sprintf(
+				/* translators: 1: old type, 2: new type, 3: previous application reference */
+				__( 'Membership type changed from %1$s to %2$s. Previous application %3$s.', 'mms-membership' ),
+				'' !== $old_label ? $old_label : '—',
+				$new_label,
+				$previous && '' !== (string) $previous['reference'] ? $previous['reference'] : '#' . $previous_id
+			)
+		);
 	}
 
 	/**
@@ -809,7 +943,7 @@ class MMS_Payments {
 		$status = isset( $application['status'] ) ? $application['status'] : '';
 
 		if ( MMS_Status::APPROVED_UNPAID === $status ) {
-			return self::KIND_INITIAL;
+			return ! empty( $application['previous_application_id'] ) ? self::KIND_UPGRADE : self::KIND_INITIAL;
 		}
 
 		if ( MMS_Status::EXPIRED === $status ) {
@@ -875,6 +1009,7 @@ class MMS_Payments {
 		return array(
 			self::KIND_INITIAL => __( 'Initial', 'mms-membership' ),
 			self::KIND_RENEWAL => __( 'Renewal', 'mms-membership' ),
+			self::KIND_UPGRADE => __( 'Membership type change', 'mms-membership' ),
 		);
 	}
 
@@ -998,24 +1133,28 @@ class MMS_Payments {
 
 		$amount   = round( (float) $type['fee'], 2 );
 		$currency = isset( $type['currency'] ) ? $type['currency'] : 'MYR';
+		$pricing  = self::checkout_breakdown( $amount, $currency );
 		$now      = current_time( 'mysql' );
 		$invoice  = self::next_invoice_no( $application );
 
 		$inserted = $wpdb->insert(
 			MMS_DB::table( MMS_DB::PAYMENT ),
 			array(
-				'application_id' => (int) $application['id'],
-				'invoice_no'     => $invoice,
-				'amount'         => $amount,
-				'currency'       => $currency,
-				'status'         => 'pending',
-				'kind'           => $kind,
-				'provider'       => 'invoice',
-				'provider_ref'   => '',
-				'created_at'     => $now,
-				'updated_at'     => $now,
+				'application_id'  => (int) $application['id'],
+				'invoice_no'      => $invoice,
+				'amount'          => (float) $pricing['total'],
+				'base_amount'     => (float) $pricing['base_amount'],
+				'transaction_fee' => (float) $pricing['transaction_fee'],
+				'fee_bearer'      => $pricing['fee_bearer'],
+				'currency'        => $currency,
+				'status'          => 'pending',
+				'kind'            => $kind,
+				'provider'        => 'invoice',
+				'provider_ref'    => '',
+				'created_at'      => $now,
+				'updated_at'      => $now,
 			),
-			array( '%d', '%s', '%f', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
+			array( '%d', '%s', '%f', '%f', '%f', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
 		);
 
 		if ( ! $inserted ) {
@@ -1031,7 +1170,7 @@ class MMS_Payments {
 				/* translators: 1: invoice number, 2: formatted amount */
 				__( 'Invoice %1$s created for %2$s.', 'mms-membership' ),
 				$invoice,
-				self::format_amount( $amount, $currency )
+				self::format_amount( $pricing['total'], $currency )
 			),
 			get_current_user_id()
 		);
@@ -1116,14 +1255,21 @@ class MMS_Payments {
 		}
 
 		$currency = isset( $payment['currency'] ) ? $payment['currency'] : 'MYR';
+		$pricing  = self::payment_breakdown( $payment );
 		$rows     = array(
 			__( 'Membership number', 'mms-membership' ) => $number,
 			__( 'Membership type', 'mms-membership' )   => $type ? $type['label'] : $application['membership_type'],
-			__( 'Amount paid', 'mms-membership' )       => self::format_amount( $payment['amount'], $currency ),
-			__( 'Invoice', 'mms-membership' )           => $payment['invoice_no'],
-			__( 'Valid from', 'mms-membership' )        => $start->format( 'j F Y' ),
-			__( 'Valid until', 'mms-membership' )       => $expires->format( 'j F Y' ),
+			__( 'Membership fee', 'mms-membership' )    => self::format_amount( $pricing['base_amount'], $currency ),
 		);
+
+		if ( $pricing['transaction_fee'] > 0 ) {
+			$rows[ __( 'Transaction fee', 'mms-membership' ) ] = self::format_amount( $pricing['transaction_fee'], $currency );
+		}
+
+		$rows[ __( 'Amount paid', 'mms-membership' ) ] = self::format_amount( $payment['amount'], $currency );
+		$rows[ __( 'Invoice', 'mms-membership' ) ]     = $payment['invoice_no'];
+		$rows[ __( 'Valid from', 'mms-membership' ) ]  = $start->format( 'j F Y' );
+		$rows[ __( 'Valid until', 'mms-membership' ) ] = $expires->format( 'j F Y' );
 
 		$table = '';
 		foreach ( $rows as $label => $value ) {

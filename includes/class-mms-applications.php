@@ -323,9 +323,10 @@ class MMS_Applications {
 	 *
 	 * @param string $column Meta column name.
 	 * @param string $value Value to look for.
+	 * @param int    $exclude_application_id Application to exclude from the check.
 	 * @return bool
 	 */
-	public static function meta_exists( $column, $value ) {
+	public static function meta_exists( $column, $value, $exclude_application_id = 0 ) {
 		global $wpdb;
 
 		$value = trim( (string) $value );
@@ -333,10 +334,19 @@ class MMS_Applications {
 			return false;
 		}
 
-		$table = MMS_DB::table( MMS_DB::APPLICATION_META );
+		$table  = MMS_DB::table( MMS_DB::APPLICATION_META );
+		$sql    = "SELECT application_id FROM {$table} WHERE {$column} = %s";
+		$params = array( $value );
+
+		if ( $exclude_application_id ) {
+			$sql     .= ' AND application_id != %d';
+			$params[] = (int) $exclude_application_id;
+		}
+
+		$sql .= ' LIMIT 1';
 
 		$found = $wpdb->get_var( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-			$wpdb->prepare( "SELECT application_id FROM {$table} WHERE {$column} = %s LIMIT 1", $value )
+			$wpdb->prepare( $sql, $params )
 		);
 
 		return ! empty( $found );
@@ -440,5 +450,400 @@ class MMS_Applications {
 		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", (int) $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
 		return $row ? $row : null;
+	}
+
+	/**
+	 * Whether an application may be deleted from the admin.
+	 *
+	 * Only drafts or expired companies without payments, invoices or a linked
+	 * member account qualify; anything with financial or member history must be
+	 * kept (archive it instead).
+	 *
+	 * @param int|array<string,mixed> $application Application ID or row.
+	 * @return bool
+	 */
+	public static function can_delete( $application ) {
+		global $wpdb;
+
+		if ( ! is_array( $application ) ) {
+			$application = self::get( (int) $application );
+		}
+
+		if ( ! $application ) {
+			return false;
+		}
+
+		if ( ! in_array( (string) $application['status'], array( MMS_Status::DRAFT, MMS_Status::EXPIRED ), true ) || ! empty( $application['member_user_id'] ) ) {
+			return false;
+		}
+
+		$payments = (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare(
+				'SELECT COUNT(*) FROM ' . MMS_DB::table( MMS_DB::PAYMENT ) . ' WHERE application_id = %d',
+				(int) $application['id']
+			)
+		);
+
+		return 0 === $payments;
+	}
+
+	/**
+	 * Permanently delete a draft application, its documents and its history.
+	 *
+	 * @param int $id Application ID.
+	 * @return true|WP_Error
+	 */
+	public static function delete( $id ) {
+		global $wpdb;
+
+		$application = self::get( (int) $id );
+
+		if ( ! $application ) {
+			return new WP_Error( 'mms_delete_missing', __( 'The application no longer exists.', 'mms-membership' ) );
+		}
+
+		if ( ! self::can_delete( $application ) ) {
+			return new WP_Error( 'mms_delete_blocked', __( 'Only drafts or expired companies without payments or a member account can be deleted.', 'mms-membership' ) );
+		}
+
+		$id   = (int) $application['id'];
+		$meta = self::get_meta( $id );
+
+		foreach ( self::get_documents( $id ) as $document ) {
+			MMS_Files::delete( $document['stored_path'] );
+		}
+
+		$wpdb->delete( MMS_DB::table( MMS_DB::DOCUMENT ), array( 'application_id' => $id ), array( '%d' ) );
+		$wpdb->delete( MMS_DB::table( MMS_DB::APPLICATION_META ), array( 'application_id' => $id ), array( '%d' ) );
+		$wpdb->delete( MMS_DB::table( MMS_DB::ACTIVITY_LOG ), array( 'application_id' => $id ), array( '%d' ) );
+		$wpdb->delete( MMS_DB::table( MMS_DB::PASSWORD_RESET_QUEUE ), array( 'application_id' => $id ), array( '%d' ) );
+
+		$deleted = $wpdb->delete( MMS_DB::table( MMS_DB::APPLICATION ), array( 'id' => $id ), array( '%d' ) );
+
+		if ( ! $deleted ) {
+			return new WP_Error( 'mms_delete_failed', __( 'The application could not be deleted.', 'mms-membership' ) );
+		}
+
+		$reference = '' !== (string) $application['reference'] ? (string) $application['reference'] : '#' . $id;
+		$company   = isset( $meta['company_name'] ) && '' !== trim( (string) $meta['company_name'] ) ? trim( (string) $meta['company_name'] ) : '';
+
+		self::log(
+			0,
+			'application_deleted',
+			sprintf(
+				/* translators: 1: application reference, 2: company name */
+				__( 'Application %1$s (%2$s) deleted permanently.', 'mms-membership' ),
+				$reference,
+				$company
+			),
+			get_current_user_id()
+		);
+
+		return true;
+	}
+
+	/**
+	 * Whether an application is archived (hidden from public and member views).
+	 *
+	 * @param array<string,mixed> $application Application row.
+	 * @return bool
+	 */
+	public static function is_archived( $application ) {
+		return ! empty( $application['archived_at'] ) && '0000-00-00 00:00:00' !== $application['archived_at'];
+	}
+
+	/**
+	 * Whether an expired company may be archived.
+	 *
+	 * Archiving is blocked while a gateway bill is still pending.
+	 *
+	 * @param int|array<string,mixed> $application Application ID or row.
+	 * @return bool
+	 */
+	public static function can_archive( $application ) {
+		if ( ! is_array( $application ) ) {
+			$application = self::get( (int) $application );
+		}
+
+		if ( ! $application || self::is_archived( $application ) ) {
+			return false;
+		}
+
+		if ( MMS_Status::EXPIRED !== (string) $application['status'] ) {
+			return false;
+		}
+
+		return ! self::has_open_bill( (int) $application['id'] );
+	}
+
+	/**
+	 * Archive an expired application, keeping its records for finance and audit.
+	 *
+	 * @param int $id Application ID.
+	 * @return true|WP_Error
+	 */
+	public static function archive( $id ) {
+		global $wpdb;
+
+		$application = self::get( (int) $id );
+
+		if ( ! $application ) {
+			return new WP_Error( 'mms_archive_missing', __( 'The application no longer exists.', 'mms-membership' ) );
+		}
+
+		if ( ! self::can_archive( $application ) ) {
+			return new WP_Error( 'mms_archive_blocked', __( 'Only expired companies without a pending bill can be archived.', 'mms-membership' ) );
+		}
+
+		$id  = (int) $application['id'];
+		$now = current_time( 'mysql' );
+		$by  = get_current_user_id();
+
+		$updated = $wpdb->update(
+			MMS_DB::table( MMS_DB::APPLICATION ),
+			array(
+				'archived_at' => $now,
+				'archived_by' => $by,
+				'updated_at'  => $now,
+			),
+			array( 'id' => $id ),
+			array( '%s', '%d', '%s' ),
+			array( '%d' )
+		);
+
+		if ( false === $updated ) {
+			return new WP_Error( 'mms_archive_failed', __( 'The application could not be archived.', 'mms-membership' ) );
+		}
+
+		self::log(
+			$id,
+			'company_archived',
+			__( 'Expired company archived. It is hidden from the directory, member portal and renewals, but its records are kept.', 'mms-membership' ),
+			$by
+		);
+
+		return true;
+	}
+
+	/**
+	 * Restore an archived application to the normal expired view.
+	 *
+	 * @param int $id Application ID.
+	 * @return true|WP_Error
+	 */
+	public static function restore( $id ) {
+		global $wpdb;
+
+		$application = self::get( (int) $id );
+
+		if ( ! $application ) {
+			return new WP_Error( 'mms_restore_missing', __( 'The application no longer exists.', 'mms-membership' ) );
+		}
+
+		if ( ! self::is_archived( $application ) ) {
+			return new WP_Error( 'mms_restore_invalid', __( 'This application is not archived.', 'mms-membership' ) );
+		}
+
+		$id  = (int) $application['id'];
+		$now = current_time( 'mysql' );
+		$by  = get_current_user_id();
+
+		$updated = $wpdb->update(
+			MMS_DB::table( MMS_DB::APPLICATION ),
+			array(
+				'archived_at' => null,
+				'archived_by' => 0,
+				'updated_at'  => $now,
+			),
+			array( 'id' => $id ),
+			array( '%s', '%d', '%s' ),
+			array( '%d' )
+		);
+
+		if ( false === $updated ) {
+			return new WP_Error( 'mms_restore_failed', __( 'The application could not be restored.', 'mms-membership' ) );
+		}
+
+		self::log(
+			$id,
+			'company_restored',
+			__( 'Company restored from the archive.', 'mms-membership' ),
+			$by
+		);
+
+		return true;
+	}
+
+	/**
+	 * Whether a company may start a change of membership type.
+	 *
+	 * @param int|array<string,mixed> $application Application ID or row.
+	 * @return bool
+	 */
+	public static function can_upgrade( $application ) {
+		if ( ! is_array( $application ) ) {
+			$application = self::get( (int) $application );
+		}
+
+		if ( ! $application || self::is_archived( $application ) ) {
+			return false;
+		}
+
+		if ( ! in_array( (string) $application['status'], array( MMS_Status::ACTIVE, MMS_Status::EXPIRED ), true ) ) {
+			return false;
+		}
+
+		return ! self::has_open_bill( (int) $application['id'] );
+	}
+
+	/**
+	 * Create a linked application for a membership type change.
+	 *
+	 * The new record copies the company profile and documents, starts
+	 * approved-unpaid with a full-fee invoice, and links back to the old record
+	 * with `previous_application_id`. The old record is superseded when the
+	 * payment completes.
+	 *
+	 * @param int|array<string,mixed> $application Old application ID or row.
+	 * @param string                  $new_type    New membership type slug.
+	 * @return int|WP_Error New application ID.
+	 */
+	public static function upgrade( $application, $new_type ) {
+		global $wpdb;
+
+		if ( ! is_array( $application ) ) {
+			$application = self::get( (int) $application );
+		}
+
+		if ( ! $application || ! self::can_upgrade( $application ) ) {
+			return new WP_Error( 'mms_upgrade_blocked', __( 'This company cannot change its membership type right now. Resolve any pending bill first.', 'mms-membership' ) );
+		}
+
+		$new_type = sanitize_key( $new_type );
+		$type     = MMS_Membership_Types::get_type( $new_type );
+
+		if ( ! $type ) {
+			return new WP_Error( 'mms_upgrade_invalid', __( 'Choose a valid membership type.', 'mms-membership' ) );
+		}
+
+		if ( $new_type === (string) $application['membership_type'] ) {
+			return new WP_Error( 'mms_upgrade_invalid', __( 'Choose a different membership type.', 'mms-membership' ) );
+		}
+
+		$new_id = self::create( $new_type );
+
+		if ( ! $new_id ) {
+			return new WP_Error( 'mms_upgrade_failed', __( 'The new application could not be created.', 'mms-membership' ) );
+		}
+
+		$now = current_time( 'mysql');
+		$by  = get_current_user_id();
+
+		$wpdb->update(
+			MMS_DB::table( MMS_DB::APPLICATION ),
+			array(
+				'reference'               => self::build_reference( $new_id ),
+				'status'                  => MMS_Status::APPROVED_UNPAID,
+				'applicant_user_id'       => (int) $application['applicant_user_id'],
+				'member_user_id'          => (int) $application['member_user_id'],
+				'submitted_at'            => $now,
+				'reviewed_by'             => $by,
+				'reviewed_at'             => $now,
+				'previous_application_id' => (int) $application['id'],
+				'updated_at'              => $now,
+			),
+			array( 'id' => $new_id ),
+			array( '%s', '%s', '%d', '%d', '%s', '%d', '%s', '%d', '%s' ),
+			array( '%d' )
+		);
+
+		$meta = self::get_meta( (int) $application['id'] );
+
+		if ( ! empty( $meta ) ) {
+			$copy = $meta;
+
+			unset( $copy['application_id'], $copy['created_at'], $copy['updated_at'] );
+
+			$extra = isset( $copy['extra'] ) ? json_decode( (string) $copy['extra'], true ) : array();
+			$copy['extra'] = is_array( $extra ) ? $extra : array();
+
+			self::save_meta( $new_id, $copy );
+		}
+
+		foreach ( self::get_documents( (int) $application['id'] ) as $document ) {
+			$stored_path = MMS_Files::copy( $document['stored_path'], $new_id, $document['doc_type'] );
+
+			if ( '' === $stored_path ) {
+				continue;
+			}
+
+			$wpdb->insert(
+				MMS_DB::table( MMS_DB::DOCUMENT ),
+				array(
+					'application_id' => $new_id,
+					'doc_type'       => $document['doc_type'],
+					'original_name'  => $document['original_name'],
+					'stored_path'    => $stored_path,
+					'mime_type'      => $document['mime_type'],
+					'file_size'      => (int) $document['file_size'],
+					'review_status'  => $document['review_status'],
+					'admin_note'     => $document['admin_note'],
+					'uploaded_at'    => $now,
+				),
+				array( '%d', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s' )
+			);
+		}
+
+		$new_application = self::get( $new_id );
+		$new_meta        = self::get_meta( $new_id );
+		$old_type        = MMS_Membership_Types::get_type( (string) $application['membership_type'] );
+		$old_label       = $old_type ? $old_type['label'] : (string) $application['membership_type'];
+
+		self::log(
+			$new_id,
+			'membership_upgrade_started',
+			sprintf(
+				/* translators: 1: previous reference, 2: old type, 3: new type */
+				__( 'Membership type change started from application %1$s (%2$s → %3$s). Full fee applies and the new term starts on payment.', 'mms-membership' ),
+				'' !== (string) $application['reference'] ? $application['reference'] : '#' . (int) $application['id'],
+				$old_label,
+				$type['label']
+			),
+			$by
+		);
+
+		self::log(
+			(int) $application['id'],
+			'membership_upgrade_started',
+			sprintf(
+				/* translators: 1: new reference, 2: new type */
+				__( 'Membership type change started. New application %1$s (%2$s) is awaiting payment.', 'mms-membership' ),
+				self::build_reference( $new_id ),
+				$type['label']
+			),
+			$by
+		);
+
+		if ( class_exists( 'MMS_Payments' ) && $new_application ) {
+			MMS_Payments::ensure_invoice( $new_application, $new_meta, $type, MMS_Payments::KIND_UPGRADE );
+		}
+
+		return $new_id;
+	}
+
+	/**
+	 * Whether an application has a gateway bill awaiting payment.
+	 *
+	 * @param int $application_id Application ID.
+	 * @return bool
+	 */
+	private static function has_open_bill( $application_id ) {
+		global $wpdb;
+
+		$table = MMS_DB::table( MMS_DB::PAYMENT );
+
+		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE application_id = %d AND status = 'pending' AND provider_ref <> ''", (int) $application_id )
+		) > 0;
 	}
 }

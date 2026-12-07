@@ -134,14 +134,24 @@ class MMS_Portal {
 		$mms_open_invoice = null;
 		$mms_certificate_url = '';
 
-		if ( $mms_app && MMS_Status::APPROVED_UNPAID === $mms_status ) {
-			$mms_open_invoice = MMS_Payments::pending_invoice( $mms_app['id'], MMS_Payments::KIND_INITIAL );
-
-			if ( ! $mms_open_invoice ) {
-				MMS_Payments::ensure_invoice( $mms_app, $mms_meta, $mms_type, MMS_Payments::KIND_INITIAL );
-				$mms_payments     = MMS_Payments::for_application( $mms_app['id'] );
-				$mms_open_invoice = MMS_Payments::pending_invoice( $mms_app['id'], MMS_Payments::KIND_INITIAL );
+		if ( $mms_app && '' !== $mms_pay_kind ) {
+			if ( MMS_Status::APPROVED_UNPAID === $mms_status ) {
+				$mms_open_invoice = MMS_Payments::pending_invoice( $mms_app['id'], $mms_pay_kind );
 			}
+
+			$checkout_payment = $mms_pay_open ? $mms_pay_open : MMS_Payments::pending_invoice( $mms_app['id'], $mms_pay_kind );
+			if ( ! $checkout_payment ) {
+				$checkout_payment = MMS_Payments::ensure_invoice( $mms_app, $mms_meta, $mms_type, $mms_pay_kind );
+				$mms_payments     = MMS_Payments::for_application( $mms_app['id'] );
+			}
+
+			$mms_checkout = MMS_Payments::checkout_breakdown(
+				$mms_type ? (float) $mms_type['fee'] : 0,
+				$mms_type && ! empty( $mms_type['currency'] ) ? $mms_type['currency'] : 'MYR',
+				$checkout_payment
+			);
+		} else {
+			$mms_checkout = null;
 		}
 
 		if ( $mms_app && ! empty( $mms_app['membership_no'] ) && in_array( $mms_status, array( MMS_Status::ACTIVE, MMS_Status::EXPIRED ), true ) ) {
@@ -350,7 +360,7 @@ class MMS_Portal {
 			exit;
 		}
 
-		if ( ! in_array( $application['status'], array( MMS_Status::ACTIVE, MMS_Status::EXPIRED ), true ) ) {
+		if ( ! in_array( $application['status'], array( MMS_Status::ACTIVE, MMS_Status::EXPIRED ), true ) || ! empty( $application['archived_at'] ) ) {
 			$url = add_query_arg(
 				array(
 					'mms_msg'     => 'locked',
@@ -392,7 +402,11 @@ class MMS_Portal {
 	 * @return bool
 	 */
 	private function is_visible( $application ) {
-		return ! in_array( $application['status'], array( MMS_Status::DRAFT, MMS_Status::REJECTED ), true );
+		if ( ! empty( $application['archived_at'] ) && '0000-00-00 00:00:00' !== $application['archived_at'] ) {
+			return false;
+		}
+
+		return ! in_array( $application['status'], array( MMS_Status::DRAFT, MMS_Status::REJECTED, MMS_Status::SUPERSEDED ), true );
 	}
 
 	/**

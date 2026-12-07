@@ -218,7 +218,34 @@ class MMS_Certificate {
 		$pdf->SetTextColor( 70, 70, 70 );
 		self::write_line( $pdf, self::encode( 'Certificate No. ' . $certificate ), 150.0, 165.0, 8.5, '', 120 );
 
+		if ( MMS_Status::EXPIRED === (string) $application['status'] ) {
+			self::stamp_expired( $pdf, $expires );
+		}
+
 		return $pdf->Output( 'S' );
+	}
+
+	/**
+	 * Draw the expired badge between the certificate number and the signature
+	 * lines so an out-of-term certificate cannot pass as a current one.
+	 *
+	 * @param \setasign\Fpdi\Fpdi $pdf     PDF instance.
+	 * @param string              $expires Formatted expiry date (d/m/Y) or empty.
+	 * @return void
+	 */
+	private static function stamp_expired( $pdf, $expires ) {
+		$label = $expires ? sprintf( 'Membership ended on %s', $expires ) : 'Membership ended';
+
+		$pdf->SetFillColor( 255, 255, 255 );
+		$pdf->SetDrawColor( 170, 30, 30 );
+		$pdf->SetLineWidth( 0.6 );
+		$pdf->Rect( 119.5, 167.3, 58, 14.5, 'DF' );
+
+		$pdf->SetTextColor( 170, 30, 30 );
+		self::write_line( $pdf, self::encode( 'EXPIRED' ), 148.5, 172.6, 11, 'B', 50 );
+
+		$pdf->SetTextColor( 120, 30, 30 );
+		self::write_line( $pdf, self::encode( $label ), 148.5, 178.0, 6.8, '', 52 );
 	}
 
 	/**

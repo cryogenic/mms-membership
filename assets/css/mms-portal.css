@@ -472,6 +472,41 @@
 	color: var(--p-navy);
 }
 
+.mms-portal .mms-portal-checkout {
+	margin: 0 0 16px;
+	padding: 12px 14px;
+	border: 1px solid #e0e6f5;
+	border-radius: 10px;
+	background: rgba(255, 255, 255, 0.78);
+}
+
+.mms-portal .mms-portal-checkout > div {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 16px;
+	padding: 5px 0;
+	font-size: 13px;
+	color: var(--p-muted);
+}
+
+.mms-portal .mms-portal-checkout strong {
+	color: var(--p-ink);
+}
+
+.mms-portal .mms-portal-checkout .mms-portal-checkout-total {
+	margin-top: 5px;
+	padding-top: 10px;
+	border-top: 1px solid #dbe3f5;
+	font-size: 14px;
+	font-weight: 700;
+	color: var(--p-navy);
+}
+
+.mms-portal .mms-portal-checkout .mms-portal-checkout-total strong {
+	color: var(--p-navy);
+}
+
 .mms-portal .mms-portal-paybox p {
 	margin: 0 0 14px;
 	font-size: 14px;

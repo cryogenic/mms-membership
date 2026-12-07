@@ -19,6 +19,7 @@ class MMS_Settings {
 	const OPTION     = 'mms_settings';
 	const CAPABILITY = 'mms_manage_settings';
 	const NONCE      = 'mms_save_settings';
+	const PREVIEW_NONCE = 'mms_preview_email';
 
 	/**
 	 * Save settings from the admin-post request.
@@ -67,6 +68,7 @@ class MMS_Settings {
 			'mode'          => ( isset( $_POST['payment_mode'] ) && 'live' === $_POST['payment_mode'] ) ? 'live' : 'sandbox',
 			'category_code' => isset( $_POST['payment_category_code'] ) ? sanitize_text_field( wp_unslash( $_POST['payment_category_code'] ) ) : '',
 			'secret_key'    => '' !== $new_secret ? $new_secret : ( isset( $current_payment['secret_key'] ) ? $current_payment['secret_key'] : '' ),
+			'fee_bearer'    => ( isset( $_POST['payment_fee_bearer'] ) && 'member' === $_POST['payment_fee_bearer'] ) ? 'member' : 'macm',
 		);
 
 		$logo_id = isset( $settings['invoice_logo_id'] ) ? absint( $settings['invoice_logo_id'] ) : 0;
@@ -117,6 +119,10 @@ class MMS_Settings {
 			);
 		}
 		$settings['emails'] = $emails;
+		$settings['email_paused'] = ! empty( $_POST['email_paused'] ) ? 1 : 0;
+
+		$current_ai = isset( $settings['ai_chat'] ) && is_array( $settings['ai_chat'] ) ? $settings['ai_chat'] : array();
+		$settings['ai_chat'] = MMS_AI_Chat::sanitize_settings( isset( $_POST['ai_chat'] ) ? wp_unslash( $_POST['ai_chat'] ) : array(), $current_ai ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 
 		update_option( self::OPTION, $settings, false );
 
@@ -281,6 +287,39 @@ class MMS_Settings {
 	}
 
 	/**
+	 * Render the current template content as a preview email.
+	 *
+	 * @return void
+	 */
+	public static function ajax_preview_email() {
+		if ( ! current_user_can( self::CAPABILITY ) ) {
+			wp_send_json_error( array( 'message' => __( 'You do not have permission to preview this email.', 'mms-membership' ) ), 403 );
+		}
+
+		check_ajax_referer( self::PREVIEW_NONCE, 'nonce' );
+
+		$key     = isset( $_POST['template'] ) ? sanitize_key( wp_unslash( $_POST['template'] ) ) : '';
+		$subject = isset( $_POST['subject'] ) ? wp_unslash( $_POST['subject'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$body    = isset( $_POST['body'] ) ? wp_unslash( $_POST['body'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+
+		$current = MMS_Emails::get( $key );
+
+		if ( null === $current ) {
+			wp_send_json_error( array( 'message' => __( 'Unknown email template.', 'mms-membership' ) ), 400 );
+		}
+
+		if ( '' === trim( (string) $subject ) ) {
+			$subject = $current['subject'];
+		}
+
+		if ( '' === trim( wp_strip_all_tags( (string) $body ) ) && false === strpos( (string) $body, '<img' ) ) {
+			$body = $current['body'];
+		}
+
+		wp_send_json_success( MMS_Emails::preview( $key, $subject, $body ) );
+	}
+
+	/**
 	 * Render the settings form.
 	 *
 	 * @return void
@@ -294,6 +333,7 @@ class MMS_Settings {
 		$docs  = MMS_Membership_Types::get_document_types();
 		$states = MMS_Membership_Types::get_states();
 		$payment = MMS_Payments::settings();
+		$ai_chat = MMS_AI_Chat::get_settings();
 		$all_settings = get_option( self::OPTION, array() );
 		$logo_id      = isset( $all_settings['invoice_logo_id'] ) ? absint( $all_settings['invoice_logo_id'] ) : 0;
 		$email_tpls   = array();
@@ -338,6 +378,7 @@ class MMS_Settings {
 					'emails'   => __( 'Emails', 'mms-membership' ),
 					'branding' => __( 'Branding', 'mms-membership' ),
 					'payments' => __( 'Payments', 'mms-membership' ),
+						'ai_chat'  => __( 'AI Chat', 'mms-membership' ),
 				);
 				$tab_index = 0;
 				foreach ( $tabs as $tab_key => $tab_label ) :
@@ -494,47 +535,129 @@ class MMS_Settings {
 				<h2><?php esc_html_e( 'Email notifications', 'mms-membership' ); ?></h2>
 				<p><?php esc_html_e( 'Customise the wording of transactional emails. The branded layout, application details and action buttons are added automatically. Leave a field blank to use the default wording.', 'mms-membership' ); ?></p>
 
+				<?php
+				$email_short_labels = array(
+					'delivery'   => __( 'Delivery', 'mms-membership' ),
+					'approved'   => __( 'Approved', 'mms-membership' ),
+					'payment'    => __( 'Payment', 'mms-membership' ),
+					'account'    => __( 'Account', 'mms-membership' ),
+					'password'   => __( 'Password', 'mms-membership' ),
+					'reset_link' => __( 'Reset link', 'mms-membership' ),
+					'company'    => __( 'New company', 'mms-membership' ),
+				);
+				$email_subtabs      = array( 'delivery' => $email_short_labels['delivery'] );
+
+				foreach ( $email_tpls as $email_key => $email_tpl ) {
+					$email_subtabs[ $email_key ] = isset( $email_short_labels[ $email_key ] )
+						? $email_short_labels[ $email_key ]
+						: MMS_Emails::template_keys()[ $email_key ];
+				}
+				?>
+				<nav class="mms-subtabs" role="tablist" aria-label="<?php esc_attr_e( 'Email sections', 'mms-membership' ); ?>">
+					<?php $sub_index = 0; ?>
+					<?php foreach ( $email_subtabs as $sub_key => $sub_label ) : ?>
+						<button type="button" class="mms-subtab<?php echo 0 === $sub_index ? ' is-active' : ''; ?>" id="mms-etab-<?php echo esc_attr( $sub_key ); ?>" role="tab" aria-controls="mms-epanel-<?php echo esc_attr( $sub_key ); ?>" aria-selected="<?php echo 0 === $sub_index ? 'true' : 'false'; ?>" tabindex="<?php echo 0 === $sub_index ? '0' : '-1'; ?>" data-mms-subtab="<?php echo esc_attr( $sub_key ); ?>"><?php echo esc_html( $sub_label ); ?></button>
+						<?php $sub_index++; ?>
+					<?php endforeach; ?>
+				</nav>
+
+				<div class="mms-subtab-panel is-active" id="mms-epanel-delivery" role="tabpanel" aria-labelledby="mms-etab-delivery">
+					<div class="mms-bulk-panel-head">
+						<div>
+							<p class="mms-bulk-kicker"><?php esc_html_e( 'Delivery guardrail', 'mms-membership' ); ?></p>
+							<h3><?php esc_html_e( 'Control outbound email', 'mms-membership' ); ?></h3>
+							<p><?php esc_html_e( 'Pause transactional mail while you import data or test the system, then switch it back on. Everything else in MMS keeps working normally.', 'mms-membership' ); ?></p>
+						</div>
+					</div>
+
+					<div class="mms-bulk-message-card mms-email-pause-card">
+						<label class="mms-email-pause-toggle" for="mms-email-paused">
+							<input type="checkbox" id="mms-email-paused" name="email_paused" value="1" <?php checked( ! empty( $all_settings['email_paused'] ) ); ?> />
+							<span class="mms-email-pause-copy">
+								<strong><?php esc_html_e( 'Pause all outbound email', 'mms-membership' ); ?></strong>
+								<small><?php esc_html_e( 'When enabled, no email leaves the site — reminders, receipts, reset links and bulk email are skipped — while the rest of the system behaves normally. Use this during data imports and live testing, then switch it off.', 'mms-membership' ); ?></small>
+							</span>
+							<span class="mms-email-pause-state">
+								<span class="is-paused"><?php esc_html_e( 'Paused', 'mms-membership' ); ?></span>
+								<span class="is-active"><?php esc_html_e( 'Active', 'mms-membership' ); ?></span>
+							</span>
+						</label>
+
+						<div class="mms-bulk-editor-note">
+							<span class="dashicons dashicons-shield-alt" aria-hidden="true"></span>
+							<p><?php esc_html_e( 'Previewing a template never sends anything. Scheduled reminders and queued bulk email keep running, but their messages are skipped while paused.', 'mms-membership' ); ?></p>
+						</div>
+					</div>
+				</div>
+
 				<?php foreach ( $email_tpls as $email_key => $email_tpl ) : ?>
-					<div class="mms-email-template">
-						<h3><?php echo esc_html( MMS_Emails::template_keys()[ $email_key ] ); ?></h3>
+					<div class="mms-email-template mms-subtab-panel" id="mms-epanel-<?php echo esc_attr( $email_key ); ?>" role="tabpanel" aria-labelledby="mms-etab-<?php echo esc_attr( $email_key ); ?>">
+						<div class="mms-bulk-panel-head mms-email-template-head">
+							<div>
+								<p class="mms-bulk-kicker"><?php esc_html_e( 'Email template', 'mms-membership' ); ?></p>
+								<h3><?php echo esc_html( MMS_Emails::template_keys()[ $email_key ] ); ?></h3>
+								<p><?php esc_html_e( 'Use the full editor to add formatting, links, tables and Media Library images.', 'mms-membership' ); ?></p>
+							</div>
+							<button type="button" class="mms-btn mms-btn-outline mms-email-preview-btn" data-mms-email-preview="<?php echo esc_attr( $email_key ); ?>" data-mms-email-preview-label="<?php echo esc_attr( MMS_Emails::template_keys()[ $email_key ] ); ?>">
+								<span class="dashicons dashicons-visibility" aria-hidden="true"></span>
+								<?php esc_html_e( 'Preview', 'mms-membership' ); ?>
+							</button>
+						</div>
 
-						<div class="mms-form-field">
-							<label for="mms-email-<?php echo esc_attr( $email_key ); ?>-subject"><?php esc_html_e( 'Subject', 'mms-membership' ); ?></label>
+						<div class="mms-bulk-message-card">
+							<p class="mms-bulk-field-label">
+								<label for="mms-email-<?php echo esc_attr( $email_key ); ?>-subject"><?php esc_html_e( 'Email subject', 'mms-membership' ); ?></label>
+							</p>
 							<input type="text" id="mms-email-<?php echo esc_attr( $email_key ); ?>-subject" name="emails[<?php echo esc_attr( $email_key ); ?>][subject]" value="<?php echo esc_attr( $email_tpl['subject'] ); ?>" class="large-text" />
-						</div>
 
-						<div class="mms-form-field mms-email-body">
-							<label><?php esc_html_e( 'Message', 'mms-membership' ); ?></label>
-							<?php
-							wp_editor(
-								$email_tpl['body'],
-								'mms-email-' . $email_key . '-body',
-								array(
-									'textarea_name' => 'emails[' . $email_key . '][body]',
-									'textarea_rows' => 8,
-									'media_buttons' => false,
-									'tinymce'       => array(
-										'toolbar1' => 'formatselect,bold,italic,bullist,numlist,link,unlink,undo,redo',
-										'toolbar2' => '',
-									),
-								)
-							);
-							?>
-						</div>
+							<div class="mms-placeholder-bar">
+								<span><?php esc_html_e( 'Personalise with', 'mms-membership' ); ?></span>
+								<?php foreach ( MMS_Emails::placeholders( $email_key ) as $email_tag => $email_label ) : ?>
+									<button type="button" class="mms-btn mms-btn-ghost" title="<?php echo esc_attr( $email_label ); ?>" data-mms-email-placeholder="<?php echo esc_attr( $email_tag ); ?>" data-mms-editor="mms-email-<?php echo esc_attr( $email_key ); ?>-body"><?php echo esc_html( $email_tag ); ?></button>
+								<?php endforeach; ?>
+							</div>
 
-						<p class="mms-form-hint">
-							<?php esc_html_e( 'Placeholders:', 'mms-membership' ); ?>
-							<?php
-							$email_placeholders = MMS_Emails::placeholders( $email_key );
-							$email_tags         = array();
-							foreach ( $email_placeholders as $tag => $label ) {
-								$email_tags[] = '<code>' . esc_html( $tag ) . '</code> ' . esc_html( $label );
-							}
-							echo implode( ' &middot; ', $email_tags ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped above.
-							?>
-						</p>
+							<div class="mms-email-body">
+								<?php
+								wp_editor(
+									$email_tpl['body'],
+									'mms-email-' . $email_key . '-body',
+									array(
+										'textarea_name' => 'emails[' . $email_key . '][body]',
+										'textarea_rows' => 8,
+										'editor_height' => 320,
+										'media_buttons' => true,
+										'quicktags'     => true,
+										'tinymce'       => array(
+											'plugins'  => 'lists,link,image,table,textcolor,colorpicker,fullscreen,paste,hr,charmap,wordpress,media',
+											'toolbar1' => 'formatselect fontsizeselect | bold italic underline strikethrough | forecolor backcolor | alignleft aligncenter alignright | bullist numlist blockquote | link unlink | image table hr | removeformat undo redo fullscreen',
+										),
+									)
+								);
+								?>
+							</div>
+
+							<div class="mms-bulk-editor-note">
+								<span class="dashicons dashicons-lightbulb" aria-hidden="true"></span>
+								<p><?php esc_html_e( 'Click a tag to insert it at the cursor. Tags are replaced with each member\'s details when the email is sent.', 'mms-membership' ); ?></p>
+							</div>
+						</div>
 					</div>
 				<?php endforeach; ?>
+
+				<div class="mms-bulk-modal" data-mms-email-preview-modal hidden>
+					<div class="mms-bulk-modal-card mms-email-preview-card">
+						<div class="mms-bulk-modal-head">
+							<div class="mms-email-preview-meta">
+								<strong><?php esc_html_e( 'Email preview', 'mms-membership' ); ?></strong>
+								<span class="mms-email-preview-template" data-mms-email-preview-title></span>
+								<span class="mms-email-preview-subject" data-mms-email-preview-subject></span>
+							</div>
+							<button type="button" class="mms-btn mms-btn-outline" data-mms-close-email-preview><?php esc_html_e( 'Close', 'mms-membership' ); ?></button>
+						</div>
+						<iframe title="<?php esc_attr_e( 'Email preview', 'mms-membership' ); ?>" data-mms-email-preview-frame sandbox=""></iframe>
+					</div>
+				</div>
 			</div>
 
 			<div class="mms-form-card mms-tab-panel" id="mms-panel-branding" role="tabpanel" aria-labelledby="mms-tab-branding">
@@ -579,6 +702,16 @@ class MMS_Settings {
 						</td>
 					</tr>
 					<tr>
+						<th scope="row"><label for="mms-payment-fee-bearer"><?php esc_html_e( 'Transaction fee bearer', 'mms-membership' ); ?></label></th>
+						<td>
+							<select id="mms-payment-fee-bearer" name="payment_fee_bearer">
+								<option value="macm" <?php selected( 'member' !== $payment['fee_bearer'] ); ?>><?php esc_html_e( 'MACM absorbs the RM1.00 fee', 'mms-membership' ); ?></option>
+								<option value="member" <?php selected( 'member' === $payment['fee_bearer'] ); ?>><?php esc_html_e( 'Member pays the RM1.00 fee', 'mms-membership' ); ?></option>
+							</select>
+							<p class="description"><?php esc_html_e( 'Applies to new online invoices. Existing invoices and active bills keep their original total. Manual payments are not charged this fee.', 'mms-membership' ); ?></p>
+						</td>
+					</tr>
+					<tr>
 						<th scope="row"><label for="mms-payment-mode"><?php esc_html_e( 'Mode', 'mms-membership' ); ?></label></th>
 						<td>
 							<select id="mms-payment-mode" name="payment_mode">
@@ -603,7 +736,100 @@ class MMS_Settings {
 				</table>
 			</div>
 
-			<div class="mms-form-actions mms-settings-actions">
+							<div class="mms-form-card mms-tab-panel" id="mms-panel-ai_chat" role="tabpanel" aria-labelledby="mms-tab-ai_chat">
+					<div class="mms-ai-settings-heading">
+						<div>
+							<h2><?php esc_html_e( 'AI Chat (Groq)', 'mms-membership' ); ?></h2>
+							<p><?php esc_html_e( 'A floating FAQ assistant for public pages and the member portal. It has no access to accounts, applications, payments or the database.', 'mms-membership' ); ?></p>
+						</div>
+						<label class="mms-ai-switch">
+							<input type="checkbox" name="ai_chat[enabled]" value="1" <?php checked( ! empty( $ai_chat['enabled'] ) ); ?> />
+							<span><?php esc_html_e( 'Enable AI Chat', 'mms-membership' ); ?></span>
+						</label>
+					</div>
+
+					<div class="mms-ai-connection">
+						<div class="mms-form-field">
+							<label for="mms-ai-api-key"><?php esc_html_e( 'Groq API key', 'mms-membership' ); ?></label>
+							<input type="password" id="mms-ai-api-key" name="ai_chat[api_key]" value="" class="regular-text" autocomplete="new-password" placeholder="<?php echo esc_attr( '' !== $ai_chat['api_key'] ? __( 'Saved — leave blank to keep', 'mms-membership' ) : __( 'Paste your Groq API key', 'mms-membership' ) ); ?>" />
+							<p class="description"><?php esc_html_e( 'Stored only in the WordPress database and used by the server. The key is never sent to visitors.', 'mms-membership' ); ?></p>
+						</div>
+						<div class="mms-ai-test">
+							<button type="button" class="mms-btn mms-btn-outline" data-mms-ai-test><?php esc_html_e( 'Test connection', 'mms-membership' ); ?></button>
+							<p class="mms-ai-test-status" data-mms-ai-test-status role="status" aria-live="polite"></p>
+						</div>
+						<?php if ( '' !== $ai_chat['api_key'] ) : ?>
+							<label class="mms-check mms-ai-clear-key">
+								<input type="checkbox" name="ai_chat[clear_api_key]" value="1" />
+								<?php esc_html_e( 'Remove the saved API key', 'mms-membership' ); ?>
+							</label>
+						<?php endif; ?>
+					</div>
+
+					<div class="mms-ai-settings-grid">
+						<div class="mms-form-field">
+							<label for="mms-ai-model"><?php esc_html_e( 'Model', 'mms-membership' ); ?></label>
+							<input type="text" id="mms-ai-model" name="ai_chat[model]" value="<?php echo esc_attr( $ai_chat['model'] ); ?>" class="regular-text" maxlength="100" />
+							<p class="description"><?php esc_html_e( 'Default: qwen/qwen3.8-27b. Save changes before testing.', 'mms-membership' ); ?></p>
+						</div>
+						<div class="mms-form-field">
+							<label for="mms-ai-display"><?php esc_html_e( 'Show chat on', 'mms-membership' ); ?></label>
+							<select id="mms-ai-display" name="ai_chat[display]">
+								<option value="both" <?php selected( 'both', $ai_chat['display'] ); ?>><?php esc_html_e( 'Public pages and member portal', 'mms-membership' ); ?></option>
+								<option value="public" <?php selected( 'public', $ai_chat['display'] ); ?>><?php esc_html_e( 'Public pages only', 'mms-membership' ); ?></option>
+								<option value="member" <?php selected( 'member', $ai_chat['display'] ); ?>><?php esc_html_e( 'Member portal only (logged in)', 'mms-membership' ); ?></option>
+							</select>
+						</div>
+					</div>
+
+					<div class="mms-form-field">
+						<label for="mms-ai-welcome"><?php esc_html_e( 'Welcome message', 'mms-membership' ); ?></label>
+						<textarea id="mms-ai-welcome" name="ai_chat[welcome_message]" rows="3" class="large-text" maxlength="500"><?php echo esc_textarea( $ai_chat['welcome_message'] ); ?></textarea>
+					</div>
+
+					<details class="mms-ai-knowledge">
+						<summary><?php esc_html_e( 'Approved FAQ and answer rules', 'mms-membership' ); ?></summary>
+						<div class="mms-form-field">
+							<label for="mms-ai-system-prompt"><?php esc_html_e( 'Assistant instructions', 'mms-membership' ); ?></label>
+							<textarea id="mms-ai-system-prompt" name="ai_chat[system_prompt]" rows="8" class="large-text" maxlength="6000"><?php echo esc_textarea( $ai_chat['system_prompt'] ); ?></textarea>
+							<p class="description"><?php esc_html_e( 'The server always appends mandatory FAQ-only and privacy rules. This assistant must not be used for member-specific decisions.', 'mms-membership' ); ?></p>
+						</div>
+						<div class="mms-form-field">
+							<label for="mms-ai-faq-notes"><?php esc_html_e( 'Approved supplementary FAQ notes', 'mms-membership' ); ?></label>
+							<textarea id="mms-ai-faq-notes" name="ai_chat[faq_notes]" rows="7" class="large-text" maxlength="6000" placeholder="<?php esc_attr_e( 'Optional approved facts that the assistant may use.', 'mms-membership' ); ?>"><?php echo esc_textarea( $ai_chat['faq_notes'] ); ?></textarea>
+							<p class="description"><?php esc_html_e( 'Do not enter member data, credentials, unconfirmed fees, legal terms or payment details.', 'mms-membership' ); ?></p>
+						</div>
+					</details>
+
+					<h3 class="mms-ai-section-title"><?php esc_html_e( 'Usage limits', 'mms-membership' ); ?></h3>
+					<div class="mms-ai-limit-grid">
+						<?php
+						$ai_limits = array(
+							'max_message_length'         => __( 'Max message characters', 'mms-membership' ),
+							'max_history_messages'       => __( 'History messages sent', 'mms-membership' ),
+							'max_output_tokens'          => __( 'Max output tokens', 'mms-membership' ),
+							'requests_per_minute'        => __( 'Requests / client / minute', 'mms-membership' ),
+							'requests_per_day'           => __( 'Requests / client / day', 'mms-membership' ),
+							'global_requests_per_minute' => __( 'Global requests / minute', 'mms-membership' ),
+							'global_requests_per_day'    => __( 'Global requests / day', 'mms-membership' ),
+							'global_tokens_per_minute'   => __( 'Global estimated tokens / minute', 'mms-membership' ),
+						);
+						foreach ( $ai_limits as $ai_key => $ai_label ) :
+							?>
+							<div class="mms-form-field">
+								<label for="mms-ai-<?php echo esc_attr( $ai_key ); ?>"><?php echo esc_html( $ai_label ); ?></label>
+								<input type="number" id="mms-ai-<?php echo esc_attr( $ai_key ); ?>" name="ai_chat[<?php echo esc_attr( $ai_key ); ?>]" value="<?php echo esc_attr( (int) $ai_chat[ $ai_key ] ); ?>" class="small-text" min="0" step="1" />
+							</div>
+						<?php endforeach; ?>
+					</div>
+
+					<div class="mms-ai-privacy-note">
+						<span class="dashicons dashicons-shield-alt" aria-hidden="true"></span>
+						<p><?php esc_html_e( 'Messages are processed by Groq. MMS does not save chat transcripts. Visitors are warned not to share passwords, identity numbers, email addresses, membership numbers or payment details, and matching input is blocked.', 'mms-membership' ); ?></p>
+					</div>
+				</div>
+
+				<div class="mms-form-actions mms-settings-actions">
 				<button type="submit" class="mms-btn mms-btn-primary"><?php esc_html_e( 'Save settings', 'mms-membership' ); ?></button>
 				<a class="mms-btn mms-btn-outline" href="<?php echo esc_url( admin_url( 'admin.php?page=mms-membership' ) ); ?>"><?php esc_html_e( 'Cancel', 'mms-membership' ); ?></a>
 				<span class="mms-form-hint"><?php esc_html_e( 'Settings in every tab are saved together.', 'mms-membership' ); ?></span>

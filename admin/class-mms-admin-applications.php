@@ -25,7 +25,13 @@ class MMS_Admin_Applications {
 	const NONCE_UPDATE   = 'mms_admin_member_account_update';
 	const NONCE_LINK     = 'mms_admin_member_link';
 	const NONCE_UNLINK   = 'mms_admin_member_unlink';
+	const NONCE_EXPORT   = 'mms_export_companies';
+	const NONCE_DELETE   = 'mms_delete_application';
+	const NONCE_ARCHIVE  = 'mms_archive_application';
+	const NONCE_RESTORE  = 'mms_restore_application';
+	const NONCE_UPGRADE  = 'mms_change_membership_type';
 	const PER_PAGE       = 20;
+	const EXPORT_LIMIT   = 10000;
 
 	/**
 	 * Register the POST handlers.
@@ -44,6 +50,11 @@ class MMS_Admin_Applications {
 		add_action( 'admin_post_mms_admin_member_update', array( __CLASS__, 'handle_member_account_update' ) );
 		add_action( 'admin_post_mms_admin_member_link', array( __CLASS__, 'handle_member_link' ) );
 		add_action( 'admin_post_mms_admin_member_unlink', array( __CLASS__, 'handle_member_unlink' ) );
+		add_action( 'admin_post_mms_export_companies', array( __CLASS__, 'handle_export' ) );
+		add_action( 'admin_post_mms_delete_application', array( __CLASS__, 'handle_delete' ) );
+		add_action( 'admin_post_mms_archive_application', array( __CLASS__, 'handle_archive' ) );
+		add_action( 'admin_post_mms_restore_application', array( __CLASS__, 'handle_restore' ) );
+		add_action( 'admin_post_mms_change_membership_type', array( __CLASS__, 'handle_change_type' ) );
 	}
 
 	/**
@@ -223,6 +234,9 @@ class MMS_Admin_Applications {
 			MMS_DB::table( MMS_DB::PAYMENT ),
 			array(
 				'amount'          => $amount,
+				'base_amount'     => $amount,
+				'transaction_fee' => 0.00,
+				'fee_bearer'      => 'none',
 				'provider'        => 'manual',
 				'channel'         => $channel,
 				'transaction_ref' => $reference,
@@ -230,11 +244,14 @@ class MMS_Admin_Applications {
 				'updated_at'      => current_time( 'mysql' ),
 			),
 			array( 'id' => (int) $payment['id'] ),
-			array( '%f', '%s', '%s', '%s', '%s', '%s' ),
+			array( '%f', '%f', '%f', '%s', '%s', '%s', '%s', '%s', '%s' ),
 			array( '%d' )
 		);
 
 		$payment['amount']          = $amount;
+		$payment['base_amount']     = $amount;
+		$payment['transaction_fee'] = 0.00;
+		$payment['fee_bearer']      = 'none';
 		$payment['provider']        = 'manual';
 		$payment['channel']         = $channel;
 		$payment['transaction_ref'] = $reference;
@@ -262,13 +279,13 @@ class MMS_Admin_Applications {
 	}
 
 	/**
-	 * Replace the linked member password and email the new login details.
+	 * Queue a one-time password reset email for the linked member account.
 	 *
 	 * @return void
 	 */
 	public static function handle_member_password() {
-		if ( ! current_user_can( 'mms_review_application' ) ) {
-			wp_die( esc_html__( 'You do not have permission to change member passwords.', 'mms-membership' ), 403 );
+		if ( ! current_user_can( MMS_Admin_Members::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You do not have permission to manage member password resets.', 'mms-membership' ), 403 );
 		}
 
 		check_admin_referer( self::NONCE_PASSWORD );
@@ -286,47 +303,28 @@ class MMS_Admin_Applications {
 			self::back_to( $application_id, 'member_password_no_account' );
 		}
 
-		if ( user_can( $user, 'mms_review_application' ) ) {
+		if ( MMS_Members::is_staff_account( $user ) ) {
 			self::back_to( $application_id, 'member_password_admin' );
 		}
 
-		// Passwords keep every character the admin typed; only the length is enforced.
-		$password = isset( $_POST['new_password'] ) && is_string( $_POST['new_password'] )
-			? (string) wp_unslash( $_POST['new_password'] )
-			: '';
-
-		if ( strlen( $password ) < 8 || strlen( $password ) > 200 ) {
-			self::back_to( $application_id, 'member_password_short' );
+		if ( ! MMS_Password_Reset_Queue::request_allowed( get_current_user_id() ) ) {
+			self::back_to( $application_id, 'password_reset_throttled' );
 		}
 
-		MMS_Members::reset_password( $user, $password );
+		MMS_Password_Reset_Queue::record_request( get_current_user_id() );
+		$result = MMS_Password_Reset_Queue::enqueue( $user->ID, $application_id, get_current_user_id(), 'company' );
 
-		MMS_Applications::log(
-			$application_id,
-			'password_reset_by_admin',
-			sprintf(
-				/* translators: 1: administrator display name, 2: member username */
-				__( 'Password reset by %1$s for member account %2$s.', 'mms-membership' ),
-				wp_get_current_user()->display_name,
-				$user->user_login
-			),
-			get_current_user_id()
-		);
+		if ( is_wp_error( $result ) ) {
+			$codes = array(
+				'mms_reset_already_queued' => 'password_reset_already_queued',
+				'mms_reset_cooldown'       => 'password_reset_cooldown',
+				'mms_reset_invalid_email'  => 'password_reset_invalid_email',
+			);
+			$code  = isset( $codes[ $result->get_error_code() ] ) ? $codes[ $result->get_error_code() ] : 'password_reset_failed';
+			self::back_to( $application_id, $code );
+		}
 
-		$meta = MMS_Applications::get_meta( $application_id );
-		$sent = self::send_password_email( $application, $meta, $user, $password );
-
-		MMS_Applications::log(
-			$application_id,
-			$sent ? 'email_sent' : 'email_failed',
-			$sent
-				/* translators: %s: recipient email */
-				? sprintf( __( 'New password emailed to %s.', 'mms-membership' ), $user->user_email )
-				/* translators: %s: recipient email */
-				: sprintf( __( 'New password email could not be sent to %s — check the site mail configuration.', 'mms-membership' ), $user->user_email )
-		);
-
-		self::back_to( $application_id, $sent ? 'member_password_saved' : 'member_password_email_failed' );
+		self::back_to( $application_id, 'password_reset_queued' );
 	}
 
 	/**
@@ -695,62 +693,6 @@ class MMS_Admin_Applications {
 	}
 
 	/**
-	 * Email the new password and username to the member.
-	 *
-	 * @param array   $application Application row.
-	 * @param array   $meta        Company / PIC meta.
-	 * @param WP_User $user        Linked member account.
-	 * @param string  $password    Plain password.
-	 * @return bool Whether the email was accepted for delivery.
-	 */
-	private static function send_password_email( $application, $meta, $user, $password ) {
-		$email = (string) $user->user_email;
-
-		if ( '' === $email || ! is_email( $email ) ) {
-			return false;
-		}
-
-		$site      = wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
-		$name      = ! empty( $meta['pic_name'] ) ? $meta['pic_name'] : ( isset( $meta['company_name'] ) ? $meta['company_name'] : '' );
-		$reference = '' !== (string) $application['reference'] ? $application['reference'] : '#' . (int) $application['id'];
-		$type      = MMS_Membership_Types::get_type( $application['membership_type'] );
-		$login     = MMS_Members::login_url();
-
-		$context = array(
-			'name'            => $name,
-			'company_name'    => isset( $meta['company_name'] ) ? $meta['company_name'] : '',
-			'reference'       => $reference,
-			'membership_type' => $type ? $type['label'] : '',
-			'username'        => $user->user_login,
-			'password'        => $password,
-		);
-
-		$subject = MMS_Emails::subject( 'password', $context );
-		$message = MMS_Emails::body( 'password', $context );
-
-		$row      = '<tr><td style="padding:6px 12px 6px 0;color:#646970;">%1$s</td><td style="padding:6px 0;font-weight:600;">%2$s</td></tr>';
-		$details  = sprintf( $row, esc_html__( 'Username', 'mms-membership' ), esc_html( $user->user_login ) );
-		$details .= sprintf(
-			$row,
-			esc_html__( 'New password', 'mms-membership' ),
-			'<span style="font-family:Consolas,Monaco,monospace;">' . esc_html( $password ) . '</span>'
-		);
-		$details .= sprintf( $row, esc_html__( 'Reference number', 'mms-membership' ), esc_html( $reference ) );
-
-		$body = '<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f0f0f1;font-family:Arial,Helvetica,sans-serif;color:#1d2327;">'
-			. '<div style="max-width:600px;margin:0 auto;padding:24px 12px;">'
-			. '<div style="background:#ffffff;border-radius:6px;padding:32px;">'
-			. '<div style="margin:0 0 16px;font-size:15px;line-height:1.55;">' . $message . '</div>'
-			. '<table style="width:100%;border-collapse:collapse;margin:0 0 20px;font-size:15px;">' . $details . '</table>'
-			. '<p style="margin:0 0 8px;"><a href="' . esc_url( $login ) . '" style="display:inline-block;padding:12px 22px;background:#0f4c5c;color:#ffffff;text-decoration:none;border-radius:4px;font-weight:600;">' . esc_html__( 'Log in to the member portal', 'mms-membership' ) . '</a></p>'
-			. '<p style="margin:0 0 20px;font-size:13px;color:#646970;">' . esc_html__( 'For your security, change this password after signing in. If you did not expect this change, contact MACM immediately.', 'mms-membership' ) . '</p>'
-			. '<p style="margin:24px 0 0;font-size:13px;color:#646970;">' . esc_html( $site ) . '</p>'
-			. '</div></div></body></html>';
-
-		return wp_mail( $email, $subject, $body, array( 'Content-Type: text/html; charset=UTF-8' ) );
-	}
-
-	/**
 	 * Redirect back to the detail screen with a message code.
 	 *
 	 * @param int    $application_id Application ID.
@@ -764,6 +706,144 @@ class MMS_Admin_Applications {
 					'page'        => self::PAGE,
 					'application' => (int) $application_id,
 					'mms_msg'     => $message,
+				),
+				admin_url( 'admin.php' )
+			)
+		);
+		exit;
+	}
+
+	/**
+	 * Permanently delete an eligible draft application.
+	 *
+	 * @return void
+	 */
+	public static function handle_delete() {
+		if ( ! current_user_can( 'mms_review_application' ) ) {
+			wp_die( esc_html__( 'You do not have permission to delete applications.', 'mms-membership' ), 403 );
+		}
+
+		check_admin_referer( self::NONCE_DELETE );
+
+		$id     = isset( $_POST['application_id'] ) ? absint( $_POST['application_id'] ) : 0;
+		$result = MMS_Applications::delete( $id );
+
+		if ( is_wp_error( $result ) ) {
+			$message = 'mms_delete_missing' === $result->get_error_code() ? 'delete_missing' : 'delete_blocked';
+
+			if ( 'mms_delete_missing' === $result->get_error_code() ) {
+				wp_safe_redirect(
+					add_query_arg(
+						array(
+							'page'    => self::PAGE,
+							'mms_msg' => $message,
+						),
+						admin_url( 'admin.php' )
+					)
+				);
+				exit;
+			}
+
+			self::back_to( $id, $message );
+		}
+
+		wp_safe_redirect(
+			add_query_arg(
+				array(
+					'page'    => self::PAGE,
+					'mms_msg' => 'deleted',
+				),
+				admin_url( 'admin.php' )
+			)
+		);
+		exit;
+	}
+
+	/**
+	 * Archive an expired company from the list or detail screen.
+	 *
+	 * @return void
+	 */
+	public static function handle_archive() {
+		if ( ! current_user_can( 'mms_review_application' ) ) {
+			wp_die( esc_html__( 'You do not have permission to archive companies.', 'mms-membership' ), 403 );
+		}
+
+		check_admin_referer( self::NONCE_ARCHIVE );
+
+		$id   = isset( $_POST['application_id'] ) ? absint( $_POST['application_id'] ) : 0;
+		$from = isset( $_POST['from'] ) ? sanitize_key( wp_unslash( $_POST['from'] ) ) : '';
+		$result = MMS_Applications::archive( $id );
+
+		if ( is_wp_error( $result ) ) {
+			$message = 'mms_archive_blocked' === $result->get_error_code() ? 'archive_blocked' : 'archive_missing';
+			self::back_to( $id, $message );
+		}
+
+		if ( 'list' === $from ) {
+			wp_safe_redirect( add_query_arg( array( 'page' => self::PAGE, 'mms_msg' => 'archived' ), admin_url( 'admin.php' ) ) );
+			exit;
+		}
+
+		self::back_to( $id, 'archived' );
+	}
+
+	/**
+	 * Restore an archived company.
+	 *
+	 * @return void
+	 */
+	public static function handle_restore() {
+		if ( ! current_user_can( 'mms_review_application' ) ) {
+			wp_die( esc_html__( 'You do not have permission to restore companies.', 'mms-membership' ), 403 );
+		}
+
+		check_admin_referer( self::NONCE_RESTORE );
+
+		$id   = isset( $_POST['application_id'] ) ? absint( $_POST['application_id'] ) : 0;
+		$from = isset( $_POST['from'] ) ? sanitize_key( wp_unslash( $_POST['from'] ) ) : '';
+		$result = MMS_Applications::restore( $id );
+
+		if ( is_wp_error( $result ) ) {
+			$message = 'mms_restore_invalid' === $result->get_error_code() ? 'restore_invalid' : 'restore_missing';
+			self::back_to( $id, $message );
+		}
+
+		if ( 'list' === $from ) {
+			wp_safe_redirect( add_query_arg( array( 'page' => self::PAGE, 'mms_msg' => 'restored' ), admin_url( 'admin.php' ) ) );
+			exit;
+		}
+
+		self::back_to( $id, 'restored' );
+	}
+
+	/**
+	 * Start a membership type change for an active or expired company.
+	 *
+	 * @return void
+	 */
+	public static function handle_change_type() {
+		if ( ! current_user_can( 'mms_review_application' ) ) {
+			wp_die( esc_html__( 'You do not have permission to change membership types.', 'mms-membership' ), 403 );
+		}
+
+		check_admin_referer( self::NONCE_UPGRADE );
+
+		$id       = isset( $_POST['application_id'] ) ? absint( $_POST['application_id'] ) : 0;
+		$new_type = isset( $_POST['membership_type'] ) ? sanitize_key( wp_unslash( $_POST['membership_type'] ) ) : '';
+		$result   = MMS_Applications::upgrade( $id, $new_type );
+
+		if ( is_wp_error( $result ) ) {
+			$message = 'mms_upgrade_invalid' === $result->get_error_code() ? 'upgrade_invalid' : 'upgrade_blocked';
+			self::back_to( $id, $message );
+		}
+
+		wp_safe_redirect(
+			add_query_arg(
+				array(
+					'page'        => self::PAGE,
+					'application' => (int) $result,
+					'mms_msg'     => 'upgrade_created',
 				),
 				admin_url( 'admin.php' )
 			)
@@ -830,13 +910,57 @@ class MMS_Admin_Applications {
 		$app  = MMS_DB::table( MMS_DB::APPLICATION );
 		$meta = MMS_DB::table( MMS_DB::APPLICATION_META );
 		$doc  = MMS_DB::table( MMS_DB::DOCUMENT );
+		$pay  = MMS_DB::table( MMS_DB::PAYMENT );
+
+		list( $where_sql, $params ) = self::filter_where( $filters );
+
+		$count_sql = "SELECT COUNT(*) FROM {$app} a LEFT JOIN {$meta} m ON m.application_id = a.id WHERE {$where_sql}";
+		$total     = (int) $wpdb->get_var( $params ? $wpdb->prepare( $count_sql, $params ) : $count_sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+
+		$per_page  = self::PER_PAGE;
+		$offset    = ( $filters['paged'] - 1 ) * $per_page;
+		$direction = 'oldest' === $filters['order'] ? 'ASC' : 'DESC';
+
+		$rows_sql = "SELECT a.*, m.company_name, m.company_reg_no, m.pic_name, m.pic_email,
+			( SELECT COUNT(*) FROM {$doc} d WHERE d.application_id = a.id ) AS doc_total,
+			( SELECT COUNT(*) FROM {$doc} d WHERE d.application_id = a.id AND d.review_status <> 'pending' ) AS doc_reviewed,
+			( SELECT COUNT(*) FROM {$pay} p WHERE p.application_id = a.id ) AS pay_count,
+			( SELECT COUNT(*) FROM {$pay} p WHERE p.application_id = a.id AND p.status = 'pending' AND p.provider_ref <> '' ) AS open_bill_count
+			FROM {$app} a
+			LEFT JOIN {$meta} m ON m.application_id = a.id
+			WHERE {$where_sql}
+			ORDER BY COALESCE(a.submitted_at, a.created_at) {$direction}, a.id {$direction}
+			LIMIT %d OFFSET %d";
+
+		$rows = $wpdb->get_results( $wpdb->prepare( $rows_sql, array_merge( $params, array( $per_page, $offset ) ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+
+		return array(
+			'rows'  => is_array( $rows ) ? $rows : array(),
+			'total' => $total,
+		);
+	}
+
+	/**
+	 * Build the shared WHERE clause for the list and export queries.
+	 *
+	 * @param array $filters Filters from current_filters().
+	 * @return array{0:string,1:array<int,string>}
+	 */
+	private static function filter_where( $filters ) {
+		global $wpdb;
 
 		$where  = array( '1=1' );
 		$params = array();
 
-		if ( '' !== $filters['status'] && MMS_Status::is_valid( $filters['status'] ) ) {
-			$where[]  = 'a.status = %s';
-			$params[] = $filters['status'];
+		if ( 'archived' === $filters['status'] ) {
+			$where[] = 'a.archived_at IS NOT NULL';
+		} else {
+			$where[] = 'a.archived_at IS NULL';
+
+			if ( '' !== $filters['status'] && MMS_Status::is_valid( $filters['status'] ) ) {
+				$where[]  = 'a.status = %s';
+				$params[] = $filters['status'];
+			}
 		}
 
 		if ( '' !== $filters['membership_type'] ) {
@@ -854,30 +978,751 @@ class MMS_Admin_Applications {
 			$params[] = $like;
 		}
 
-		$where_sql = implode( ' AND ', $where );
+		return array( implode( ' AND ', $where ), $params );
+	}
 
-		$count_sql = "SELECT COUNT(*) FROM {$app} a LEFT JOIN {$meta} m ON m.application_id = a.id WHERE {$where_sql}";
-		$total     = (int) $wpdb->get_var( $params ? $wpdb->prepare( $count_sql, $params ) : $count_sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+	/**
+	 * Nonced download URL for exporting the current Company List view.
+	 *
+	 * @param string $format  csv, xlsx or pdf.
+	 * @param array  $filters Filters from current_filters().
+	 * @return string
+	 */
+	private static function export_url( $format, $filters ) {
+		$args = array_filter(
+			array(
+				'status'          => $filters['status'],
+				'membership_type' => $filters['membership_type'],
+				's'               => $filters['search'],
+				'order'           => $filters['order'],
+			),
+			'strlen'
+		);
 
-		$per_page  = self::PER_PAGE;
-		$offset    = ( $filters['paged'] - 1 ) * $per_page;
+		$args['action'] = 'mms_export_companies';
+		$args['format'] = $format;
+
+		return wp_nonce_url( add_query_arg( $args, admin_url( 'admin-post.php' ) ), self::NONCE_EXPORT );
+	}
+
+	/**
+	 * Stream the filtered Company List as CSV, XLSX or PDF.
+	 *
+	 * @return void
+	 */
+	public static function handle_export() {
+		if ( ! current_user_can( 'mms_review_application' ) ) {
+			wp_die( esc_html__( 'You do not have permission to export companies.', 'mms-membership' ), 403 );
+		}
+
+		check_admin_referer( self::NONCE_EXPORT );
+
+		$format = isset( $_GET['format'] ) ? sanitize_key( wp_unslash( $_GET['format'] ) ) : '';
+
+		if ( ! in_array( $format, array( 'csv', 'xlsx', 'pdf' ), true ) ) {
+			wp_die( esc_html__( 'Unsupported export format.', 'mms-membership' ), 400 );
+		}
+
+		$filters  = self::current_filters();
+		$data     = self::export_data( $filters );
+		$filename = 'mms-companies-' . wp_date( 'Y-m-d' );
+
+		if ( 'csv' === $format ) {
+			self::stream_csv( $filename . '.csv', $data['headers'], $data['rows'] );
+		}
+
+		if ( 'xlsx' === $format ) {
+			self::stream_xlsx( $filename . '.xlsx', $data['headers'], $data['rows'] );
+		}
+
+		self::stream_pdf( $filename . '.pdf', $data, $filters );
+	}
+
+	/**
+	 * Fetch every company matching the filters (not just the current page).
+	 *
+	 * @param array $filters Filters from current_filters().
+	 * @return array<int,object>
+	 */
+	private static function fetch_for_export( $filters ) {
+		global $wpdb;
+
+		$app  = MMS_DB::table( MMS_DB::APPLICATION );
+		$meta = MMS_DB::table( MMS_DB::APPLICATION_META );
+		$doc  = MMS_DB::table( MMS_DB::DOCUMENT );
+
+		list( $where_sql, $params ) = self::filter_where( $filters );
+
 		$direction = 'oldest' === $filters['order'] ? 'ASC' : 'DESC';
+		$limit     = self::EXPORT_LIMIT;
 
-		$rows_sql = "SELECT a.*, m.company_name, m.company_reg_no, m.pic_name, m.pic_email,
+		$sql = "SELECT a.*, m.company_name, m.company_reg_no, m.company_email, m.company_phone, m.company_state, m.pic_name, m.pic_email,
+			u.user_login AS member_login, u.user_email AS member_email,
 			( SELECT COUNT(*) FROM {$doc} d WHERE d.application_id = a.id ) AS doc_total,
 			( SELECT COUNT(*) FROM {$doc} d WHERE d.application_id = a.id AND d.review_status <> 'pending' ) AS doc_reviewed
 			FROM {$app} a
 			LEFT JOIN {$meta} m ON m.application_id = a.id
+			LEFT JOIN {$wpdb->users} u ON u.ID = a.member_user_id
 			WHERE {$where_sql}
 			ORDER BY COALESCE(a.submitted_at, a.created_at) {$direction}, a.id {$direction}
-			LIMIT %d OFFSET %d";
+			LIMIT %d";
 
-		$rows = $wpdb->get_results( $wpdb->prepare( $rows_sql, array_merge( $params, array( $per_page, $offset ) ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$rows = $wpdb->get_results( $wpdb->prepare( $sql, array_merge( $params, array( $limit ) ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * Column headers and display values shared by every export format.
+	 *
+	 * @param array $filters Filters from current_filters().
+	 * @return array{headers:array<int,string>,rows:array<int,array<int,string>>}
+	 */
+	private static function export_data( $filters ) {
+		$types       = MMS_Membership_Types::get_types();
+		$date_format = get_option( 'date_format' );
+
+		$headers = array(
+			__( 'Reference', 'mms-membership' ),
+			__( 'Company name', 'mms-membership' ),
+			__( 'SSM / Registration no.', 'mms-membership' ),
+			__( 'Membership type', 'mms-membership' ),
+			__( 'Status', 'mms-membership' ),
+			__( 'Membership no.', 'mms-membership' ),
+			__( 'Certificate no.', 'mms-membership' ),
+			__( 'Validity period', 'mms-membership' ),
+			__( 'Member account', 'mms-membership' ),
+			__( 'PIC name', 'mms-membership' ),
+			__( 'PIC email', 'mms-membership' ),
+			__( 'Company email', 'mms-membership' ),
+			__( 'Company phone', 'mms-membership' ),
+			__( 'State', 'mms-membership' ),
+			__( 'Documents', 'mms-membership' ),
+			__( 'Submitted', 'mms-membership' ),
+			__( 'Activated', 'mms-membership' ),
+			__( 'Expiry', 'mms-membership' ),
+		);
+
+		$rows = array();
+
+		foreach ( self::fetch_for_export( $filters ) as $row ) {
+			$rows[] = array(
+				'' !== (string) $row->reference ? $row->reference : '#' . (int) $row->id,
+				(string) $row->company_name,
+				(string) $row->company_reg_no,
+				isset( $types[ $row->membership_type ] ) ? $types[ $row->membership_type ]['label'] : (string) $row->membership_type,
+				MMS_Status::label( $row->status ),
+				(string) $row->membership_no,
+				(string) $row->certificate_no,
+				( $row->started_at || $row->expires_at )
+					? ( $row->started_at ? mysql2date( 'd/m/Y', $row->started_at ) : '—' ) . ' – ' . ( $row->expires_at ? mysql2date( 'd/m/Y', $row->expires_at ) : '—' )
+					: '',
+				$row->member_login ? $row->member_login . ' <' . $row->member_email . '>' : '',
+				(string) $row->pic_name,
+				(string) $row->pic_email,
+				(string) $row->company_email,
+				(string) $row->company_phone,
+				(string) $row->company_state,
+				sprintf(
+					/* translators: 1: reviewed documents, 2: total documents */
+					__( '%1$d / %2$d reviewed', 'mms-membership' ),
+					(int) $row->doc_reviewed,
+					(int) $row->doc_total
+				),
+				$row->submitted_at ? mysql2date( $date_format, $row->submitted_at ) : '',
+				$row->started_at ? mysql2date( $date_format, $row->started_at ) : '',
+				$row->expires_at ? mysql2date( $date_format, $row->expires_at ) : '',
+			);
+		}
 
 		return array(
-			'rows'  => is_array( $rows ) ? $rows : array(),
-			'total' => $total,
+			'headers' => $headers,
+			'rows'    => $rows,
 		);
+	}
+
+	/**
+	 * Neutralise spreadsheet formula injection in exported values.
+	 *
+	 * @param string $value Cell value.
+	 * @return string
+	 */
+	private static function csv_safe( $value ) {
+		$value = (string) $value;
+
+		if ( '' !== $value && in_array( $value[0], array( '=', '+', '-', '@', "\t", "\r" ), true ) ) {
+			$value = "'" . $value;
+		}
+
+		return $value;
+	}
+
+	/**
+	 * Send the rows as a UTF-8 CSV download.
+	 *
+	 * @param string $filename Filename.
+	 * @param array  $headers  Column headers.
+	 * @param array  $rows     Rows.
+	 * @return void
+	 */
+	public static function stream_csv( $filename, $headers, $rows ) {
+		nocache_headers();
+		header( 'Content-Type: text/csv; charset=utf-8' );
+		header( 'Content-Disposition: attachment; filename="' . sanitize_file_name( $filename ) . '"' );
+
+		$out = fopen( 'php://output', 'w' );
+
+		fwrite( $out, "\xEF\xBB\xBF" );
+		fputcsv( $out, array_map( array( __CLASS__, 'csv_safe' ), $headers ), ',', '"', '\\' );
+
+		foreach ( $rows as $row ) {
+			fputcsv( $out, array_map( array( __CLASS__, 'csv_safe' ), $row ), ',', '"', '\\' );
+		}
+
+		fclose( $out );
+		exit;
+	}
+
+	/**
+	 * Send the rows as an XLSX download.
+	 *
+	 * @param string $filename Filename.
+	 * @param array  $headers  Column headers.
+	 * @param array  $rows     Rows.
+	 * @param string $sheet    Worksheet name.
+	 * @return void
+	 */
+	public static function stream_xlsx( $filename, $headers, $rows, $sheet = 'Companies' ) {
+		$zip = self::zip_store(
+			array(
+				'[Content_Types].xml'           => self::xlsx_content_types(),
+				'_rels/.rels'                   => self::xlsx_root_rels(),
+				'xl/workbook.xml'               => self::xlsx_workbook( $sheet ),
+				'xl/_rels/workbook.xml.rels'    => self::xlsx_workbook_rels(),
+				'xl/styles.xml'                 => self::xlsx_styles(),
+				'xl/worksheets/sheet1.xml'      => self::xlsx_sheet( $headers, $rows ),
+			)
+		);
+
+		nocache_headers();
+		header( 'Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' );
+		header( 'Content-Disposition: attachment; filename="' . sanitize_file_name( $filename ) . '"' );
+		header( 'Content-Length: ' . strlen( $zip ) );
+		echo $zip; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+		exit;
+	}
+
+	/**
+	 * Build an uncompressed ZIP archive without relying on ext-zip.
+	 *
+	 * @param array<string,string> $files Archive path => contents.
+	 * @return string
+	 */
+	private static function zip_store( $files ) {
+		$local   = '';
+		$central = '';
+		$offset  = 0;
+		$now     = getdate();
+		$time    = ( $now['hours'] << 11 ) | ( $now['minutes'] << 5 ) | (int) floor( $now['seconds'] / 2 );
+		$date    = ( ( $now['year'] - 1980 ) << 9 ) | ( $now['mon'] << 5 ) | $now['mday'];
+
+		foreach ( $files as $name => $data ) {
+			$name = (string) $name;
+			$data = (string) $data;
+			$crc  = crc32( $data );
+			$size = strlen( $data );
+			$len  = strlen( $name );
+
+			$local .= pack( 'VvvvvvVVVvv', 0x04034b50, 20, 0, 0, $time, $date, $crc, $size, $size, $len, 0 ) . $name . $data;
+
+			$central .= pack( 'VvvvvvvVVVvvvvvVV', 0x02014b50, 20, 20, 0, 0, $time, $date, $crc, $size, $size, $len, 0, 0, 0, 0, 0, $offset ) . $name;
+
+			$offset += 30 + $len + $size;
+		}
+
+		$count = count( $files );
+
+		return $local . $central . pack( 'VvvvvVVv', 0x06054b50, 0, 0, $count, $count, strlen( $central ), strlen( $local ), 0 );
+	}
+
+	/**
+	 * Minimal XLSX package parts (inline strings, one styled header row).
+	 *
+	 * @return string
+	 */
+	private static function xlsx_content_types() {
+		return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+			. '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+			. '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+			. '<Default Extension="xml" ContentType="application/xml"/>'
+			. '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+			. '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+			. '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+			. '</Types>';
+	}
+
+	/**
+	 * Root package relationships.
+	 *
+	 * @return string
+	 */
+	private static function xlsx_root_rels() {
+		return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+			. '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+			. '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+			. '</Relationships>';
+	}
+
+	/**
+	 * Workbook with a single worksheet.
+	 *
+	 * @param string $sheet Worksheet name.
+	 * @return string
+	 */
+	private static function xlsx_workbook( $sheet = 'Companies' ) {
+		$sheet = htmlspecialchars( (string) $sheet, ENT_QUOTES | ENT_XML1, 'UTF-8' );
+
+		return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+			. '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+			. '<sheets><sheet name="' . $sheet . '" sheetId="1" r:id="rId1"/></sheets>'
+			. '</workbook>';
+	}
+
+	/**
+	 * Workbook relationships.
+	 *
+	 * @return string
+	 */
+	private static function xlsx_workbook_rels() {
+		return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+			. '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+			. '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+			. '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+			. '</Relationships>';
+	}
+
+	/**
+	 * Worksheet styles: bold white text on a teal fill for the header row.
+	 *
+	 * @return string
+	 */
+	private static function xlsx_styles() {
+		return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+			. '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+			. '<fonts count="2">'
+			. '<font><sz val="11"/><name val="Calibri"/></font>'
+			. '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
+			. '</fonts>'
+			. '<fills count="3">'
+			. '<fill><patternFill patternType="none"/></fill>'
+			. '<fill><patternFill patternType="gray125"/></fill>'
+			. '<fill><patternFill patternType="solid"><fgColor rgb="FF0F4C5C"/><bgColor indexed="64"/></patternFill></fill>'
+			. '</fills>'
+			. '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+			. '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+			. '<cellXfs count="2">'
+			. '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+			. '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+			. '</cellXfs>'
+			. '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+			. '</styleSheet>';
+	}
+
+	/**
+	 * Worksheet XML: frozen header row, auto filter and sized columns.
+	 *
+	 * @param array $headers Column headers.
+	 * @param array $rows    Rows.
+	 * @return string
+	 */
+	private static function xlsx_sheet( $headers, $rows ) {
+		$cols = '';
+
+		foreach ( $headers as $index => $header ) {
+			$width = max( 8, min( 48, self::text_length( $header ) + 2 ) );
+
+			foreach ( $rows as $row ) {
+				$width = max( $width, min( 48, self::text_length( $row[ $index ] ) + 2 ) );
+			}
+
+			$cols .= '<col min="' . ( $index + 1 ) . '" max="' . ( $index + 1 ) . '" width="' . $width . '" customWidth="1"/>';
+		}
+
+		$xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+			. '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+			. '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+			. '<cols>' . $cols . '</cols>'
+			. '<sheetData>';
+
+		$xml .= '<row r="1">';
+		foreach ( $headers as $index => $header ) {
+			$xml .= self::xlsx_cell( self::xlsx_column( $index ) . '1', $header, 1 );
+		}
+		$xml .= '</row>';
+
+		$row_number = 1;
+
+		foreach ( $rows as $row ) {
+			$row_number++;
+			$xml .= '<row r="' . $row_number . '">';
+
+			foreach ( $row as $index => $value ) {
+				$xml .= self::xlsx_cell( self::xlsx_column( $index ) . $row_number, $value, 0 );
+			}
+
+			$xml .= '</row>';
+		}
+
+		$xml .= '</sheetData><autoFilter ref="A1:' . self::xlsx_column( count( $headers ) - 1 ) . $row_number . '"/></worksheet>';
+
+		return $xml;
+	}
+
+	/**
+	 * Single inline-string cell.
+	 *
+	 * @param string $ref   Cell reference (e.g. A2).
+	 * @param string $value Cell value.
+	 * @param int    $style Style index.
+	 * @return string
+	 */
+	private static function xlsx_cell( $ref, $value, $style ) {
+		$clean = preg_replace( '/[^\x{09}\x{0A}\x{0D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}]/u', '', (string) $value );
+		$clean = htmlspecialchars( null === $clean ? '' : $clean, ENT_QUOTES | ENT_XML1, 'UTF-8' );
+
+		return '<c r="' . $ref . '" t="inlineStr"' . ( $style ? ' s="' . (int) $style . '"' : '' ) . '><is><t xml:space="preserve">' . $clean . '</t></is></c>';
+	}
+
+	/**
+	 * Spreadsheet column letter for a zero-based index.
+	 *
+	 * @param int $index Column index.
+	 * @return string
+	 */
+	private static function xlsx_column( $index ) {
+		$name  = '';
+		$index = (int) $index + 1;
+
+		while ( $index > 0 ) {
+			$remainder = ( $index - 1 ) % 26;
+			$name      = chr( 65 + $remainder ) . $name;
+			$index     = (int) floor( ( $index - 1 ) / 26 );
+		}
+
+		return $name;
+	}
+
+	/**
+	 * Send the rows as a branded landscape PDF.
+	 *
+	 * @param string $filename Filename.
+	 * @param array  $data     Export data with headers and rows.
+	 * @param array  $filters  Filters from current_filters().
+	 * @return void
+	 */
+	private static function stream_pdf( $filename, $data, $filters ) {
+		if ( ! class_exists( 'FPDF' ) ) {
+			wp_die( esc_html__( 'PDF export requires the bundled PDF library.', 'mms-membership' ), 500 );
+		}
+
+		$pdf = new \FPDF( 'L', 'mm', 'A4' );
+		$pdf->SetAutoPageBreak( false );
+		$pdf->SetMargins( 10, 10, 10 );
+		$pdf->SetTitle( __( 'Company list', 'mms-membership' ) );
+		$pdf->SetAuthor( MMS_Billing::ORG_NAME );
+		$pdf->SetCreator( 'MACM Membership' );
+		$pdf->AddPage();
+
+		$columns = array(
+			array( __( 'Reference', 'mms-membership' ), 24 ),
+			array( __( 'Company', 'mms-membership' ), 46 ),
+			array( __( 'SSM / Reg. no.', 'mms-membership' ), 26 ),
+			array( __( 'Type', 'mms-membership' ), 27 ),
+			array( __( 'Status', 'mms-membership' ), 30 ),
+			array( __( 'Membership no.', 'mms-membership' ), 25 ),
+			array( __( 'Certificate no.', 'mms-membership' ), 28 ),
+			array( __( 'PIC email', 'mms-membership' ), 35 ),
+			array( __( 'Validity period', 'mms-membership' ), 36 ),
+		);
+
+		$page        = 1;
+		$y           = self::pdf_head( $pdf, count( $data['rows'] ), self::pdf_filters_note( $filters ) );
+		$y           = self::pdf_table_head( $pdf, $columns, $y );
+		$line_height = 4.0;
+
+		foreach ( $data['rows'] as $row ) {
+			$pdf->SetFont( 'Helvetica', '', 7.2 );
+			$values = array( $row[0], $row[1], $row[2], $row[3], $row[4], $row[5], $row[6], $row[10], $row[7] );
+
+			$cell_lines = array();
+			$max_lines  = 1;
+
+			foreach ( $columns as $index => $column ) {
+				$cell_lines[ $index ] = self::pdf_wrap( $pdf, $values[ $index ], $column[1] - 5 );
+				$max_lines            = max( $max_lines, count( $cell_lines[ $index ] ) );
+			}
+
+			$row_height = ( $max_lines * $line_height ) + 2.0;
+
+			if ( $y + $row_height > 194 ) {
+				self::pdf_foot( $pdf, $page );
+				$pdf->AddPage();
+				$page++;
+				$y = self::pdf_continued_head( $pdf );
+				$y = self::pdf_table_head( $pdf, $columns, $y );
+			}
+
+			$x = 10;
+
+			$pdf->SetFont( 'Helvetica', '', 7.2 );
+			$pdf->SetTextColor( 29, 35, 39 );
+			$pdf->SetDrawColor( 221, 227, 234 );
+
+			foreach ( $columns as $index => $column ) {
+				$pdf->SetXY( $x, $y );
+				$pdf->Cell( $column[1], $row_height, '', 1, 0, 'L', false );
+				$pdf->SetXY( $x + 1.5, $y + 1 );
+				$pdf->MultiCell( $column[1] - 3, $line_height, implode( "\n", $cell_lines[ $index ] ), 0, 'L', false );
+				$x += $column[1];
+			}
+
+			$y += $row_height;
+		}
+
+		self::pdf_foot( $pdf, $page );
+
+		$output = $pdf->Output( 'S' );
+
+		nocache_headers();
+		header( 'Content-Type: application/pdf' );
+		header( 'Content-Disposition: attachment; filename="' . sanitize_file_name( $filename ) . '"' );
+		header( 'Content-Length: ' . strlen( $output ) );
+		echo $output; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+		exit;
+	}
+
+	/**
+	 * Branded first-page header for the PDF export.
+	 *
+	 * @param FPDF   $pdf   PDF instance.
+	 * @param int    $total Number of companies.
+	 * @param string $note  Filter summary.
+	 * @return int Y position where the table starts.
+	 */
+	private static function pdf_head( $pdf, $total, $note ) {
+		$logo = MMS_MEMBERSHIP_DIR . 'assets/images/macm-logo.png';
+
+		if ( file_exists( $logo ) ) {
+			$pdf->Image( $logo, 10, 8, 46 );
+		}
+
+		$pdf->SetTextColor( 90, 96, 110 );
+		$pdf->SetFont( 'Helvetica', '', 8 );
+		$pdf->SetXY( 150, 9 );
+		$pdf->Cell( 137, 4.4, self::pdf_text( MMS_Billing::ORG_NAME, 137 ), 0, 2, 'R' );
+		$pdf->Cell( 137, 4.4, 'No. Pendaftaran: ' . MMS_Billing::ORG_REG, 0, 2, 'R' );
+		$pdf->Cell( 137, 4.4, self::pdf_text( MMS_Billing::ORG_ADDRESS, 137 ), 0, 2, 'R' );
+		$pdf->Cell( 137, 4.4, 'Tel: ' . MMS_Billing::ORG_PHONE, 0, 2, 'R' );
+
+		$pdf->SetTextColor( 15, 76, 92 );
+		$pdf->SetFont( 'Helvetica', 'B', 16 );
+		$pdf->SetXY( 10, 30 );
+		$pdf->Cell( 150, 9, self::pdf_text( __( 'Company list', 'mms-membership' ), 150 ), 0, 0, 'L' );
+
+		$pdf->SetTextColor( 90, 96, 110 );
+		$pdf->SetFont( 'Helvetica', '', 8 );
+		$pdf->SetXY( 10, 39 );
+		$pdf->Cell(
+			277,
+			5,
+			self::pdf_text(
+				sprintf(
+					/* translators: 1: generation date and time, 2: number of companies */
+					__( 'Generated %1$s · %2$d companies', 'mms-membership' ),
+					wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ) ),
+					$total
+				) . ' · ' . $note,
+				277
+			),
+			0,
+			0,
+			'L'
+		);
+
+		return 48;
+	}
+
+	/**
+	 * Compact header repeated on later PDF pages.
+	 *
+	 * @param FPDF $pdf PDF instance.
+	 * @return int Y position where the table starts.
+	 */
+	private static function pdf_continued_head( $pdf ) {
+		$pdf->SetTextColor( 15, 76, 92 );
+		$pdf->SetFont( 'Helvetica', 'B', 10 );
+		$pdf->SetXY( 10, 9 );
+		$pdf->Cell( 200, 6, self::pdf_text( __( 'Company list (continued)', 'mms-membership' ), 200 ), 0, 0, 'L' );
+
+		return 18;
+	}
+
+	/**
+	 * Draw the PDF table header row.
+	 *
+	 * @param FPDF $pdf     PDF instance.
+	 * @param array $columns Column label and width pairs.
+	 * @param int   $y      Y position.
+	 * @return int Y position below the header row.
+	 */
+	private static function pdf_table_head( $pdf, $columns, $y ) {
+		$pdf->SetFillColor( 15, 76, 92 );
+		$pdf->SetTextColor( 255, 255, 255 );
+		$pdf->SetFont( 'Helvetica', 'B', 7.4 );
+		$pdf->SetDrawColor( 221, 227, 234 );
+
+		$x = 10;
+
+		foreach ( $columns as $column ) {
+			$pdf->SetXY( $x, $y );
+			$pdf->Cell( $column[1], 7, ' ' . self::pdf_text( $column[0], $column[1] - 4 ), 1, 0, 'L', true );
+			$x += $column[1];
+		}
+
+		return $y + 7;
+	}
+
+	/**
+	 * Footer line with page number.
+	 *
+	 * @param FPDF $pdf  PDF instance.
+	 * @param int  $page Page number.
+	 * @return void
+	 */
+	private static function pdf_foot( $pdf, $page ) {
+		$pdf->SetDrawColor( 221, 227, 234 );
+		$pdf->Line( 10, 199, 287, 199 );
+		$pdf->SetTextColor( 120, 126, 136 );
+		$pdf->SetFont( 'Helvetica', '', 7.4 );
+		$pdf->SetXY( 10, 200 );
+		$pdf->Cell( 150, 5, self::pdf_text( 'MACM Membership · macm.my', 150 ), 0, 0, 'L' );
+		$pdf->SetXY( 187, 200 );
+		$pdf->Cell( 100, 5, self::pdf_text( sprintf( /* translators: %d: page number */ __( 'Page %d', 'mms-membership' ), $page ), 100 ), 0, 0, 'R' );
+	}
+
+	/**
+	 * Short filter summary for the PDF subtitle.
+	 *
+	 * @param array $filters Filters from current_filters().
+	 * @return string
+	 */
+	private static function pdf_filters_note( $filters ) {
+		$parts = array();
+
+		if ( '' !== $filters['status'] && MMS_Status::is_valid( $filters['status'] ) ) {
+			$parts[] = __( 'Status', 'mms-membership' ) . ': ' . MMS_Status::label( $filters['status'] );
+		}
+
+		if ( '' !== $filters['membership_type'] ) {
+			$type    = MMS_Membership_Types::get_type( $filters['membership_type'] );
+			$parts[] = __( 'Type', 'mms-membership' ) . ': ' . ( $type ? $type['label'] : $filters['membership_type'] );
+		}
+
+		if ( '' !== $filters['search'] ) {
+			$parts[] = __( 'Search', 'mms-membership' ) . ': "' . $filters['search'] . '"';
+		}
+
+		$parts[] = 'newest' === $filters['order'] ? __( 'Newest first', 'mms-membership' ) : __( 'Oldest first', 'mms-membership' );
+
+		return implode( ' · ', $parts );
+	}
+
+	/**
+	 * Trim text to fit a cell and convert it to the PDF core-font encoding.
+	 *
+	 * @param string $value Text.
+	 * @param float  $width Cell width in mm.
+	 * @return string
+	 */
+	private static function pdf_text( $value, $width ) {
+		$value = trim( preg_replace( '/\s+/u', ' ', (string) $value ) );
+		$max   = max( 4, (int) floor( $width / 1.45 ) );
+
+		if ( self::text_length( $value ) > $max ) {
+			$value = ( function_exists( 'mb_substr' ) ? mb_substr( $value, 0, $max - 3 ) : substr( $value, 0, $max - 3 ) ) . '...';
+		}
+
+		$converted = iconv( 'UTF-8', 'Windows-1252//TRANSLIT', $value );
+
+		return false === $converted ? $value : $converted;
+	}
+
+	/**
+	 * Wrap text to the available cell width using the current PDF font.
+	 *
+	 * @param FPDF   $pdf   PDF instance.
+	 * @param string $value Text.
+	 * @param float  $width Usable cell width in mm.
+	 * @return array<int,string>
+	 */
+	private static function pdf_wrap( $pdf, $value, $width ) {
+		$value = trim( preg_replace( '/\s+/u', ' ', (string) $value ) );
+
+		if ( '' === $value ) {
+			return array( '' );
+		}
+
+		$converted = iconv( 'UTF-8', 'Windows-1252//TRANSLIT', $value );
+		$text      = false === $converted ? $value : $converted;
+		$max       = max( 4, $width );
+		$lines     = array();
+		$line      = '';
+
+		foreach ( explode( ' ', $text ) as $word ) {
+			if ( '' === $word ) {
+				continue;
+			}
+
+			if ( '' === $line ) {
+				$line = $word;
+			} elseif ( $pdf->GetStringWidth( $line . ' ' . $word ) <= $max ) {
+				$line .= ' ' . $word;
+			} else {
+				$lines[] = $line;
+				$line    = $word;
+			}
+		}
+
+		if ( '' !== $line ) {
+			$lines[] = $line;
+		}
+
+		$wrapped = array();
+
+		foreach ( $lines as $part ) {
+			while ( '' !== $part && $pdf->GetStringWidth( $part ) > $max ) {
+				$take = strlen( $part );
+				while ( $take > 1 && $pdf->GetStringWidth( substr( $part, 0, $take ) ) > $max ) {
+					$take--;
+				}
+				$wrapped[] = substr( $part, 0, $take );
+				$part      = substr( $part, $take );
+			}
+
+			$wrapped[] = $part;
+		}
+
+		return $wrapped ? $wrapped : array( '' );
+	}
+
+	/**
+	 * Character count with an mbstring fallback.
+	 *
+	 * @param string $value Text.
+	 * @return int
+	 */
+	private static function text_length( $value ) {
+		return function_exists( 'mb_strlen' ) ? mb_strlen( (string) $value ) : strlen( (string) $value );
 	}
 
 	/**
@@ -939,6 +1784,28 @@ class MMS_Admin_Applications {
 						?>
 					</p>
 				</div>
+			<?php elseif ( 'deleted' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'Draft application deleted.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'delete_blocked' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company cannot be deleted. Only drafts or expired companies without payments or a member account can be deleted.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'delete_missing' === $message ) : ?>
+				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'The application no longer exists.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'archived' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'Company archived. It is hidden from the directory, member portal and renewals.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'restored' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'Company restored from the archive.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'archive_blocked' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company cannot be archived. Only expired companies without a pending bill can be archived.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'archive_missing' === $message || 'restore_missing' === $message ) : ?>
+				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'The application no longer exists.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'restore_invalid' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company is not archived.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'upgrade_created' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'New application created for the membership type change. Record the payment to activate the new term.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'upgrade_blocked' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'The membership type cannot be changed while a bill is pending, or the company is not active or expired.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'upgrade_invalid' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'Choose a valid, different membership type.', 'mms-membership' ); ?></p></div>
 			<?php endif; ?>
 
 			<div class="mms-toolbar">
@@ -951,6 +1818,7 @@ class MMS_Admin_Applications {
 					<?php foreach ( $statuses as $slug => $label ) : ?>
 						<option value="<?php echo esc_attr( $slug ); ?>" <?php selected( $filters['status'], $slug ); ?>><?php echo esc_html( $label ); ?></option>
 					<?php endforeach; ?>
+					<option value="archived" <?php selected( $filters['status'], 'archived' ); ?>><?php esc_html_e( 'Archived', 'mms-membership' ); ?></option>
 				</select>
 
 				<label for="mms-filter-type" class="screen-reader-text"><?php esc_html_e( 'Membership type', 'mms-membership' ); ?></label>
@@ -977,15 +1845,24 @@ class MMS_Admin_Applications {
 				<?php endif; ?>
 			</form>
 
-				<p class="mms-toolbar-count">
-					<?php
-					printf(
-						/* translators: %d: number of companies */
-						esc_html( _n( '%d company found.', '%d companies found.', $result['total'], 'mms-membership' ) ),
-						(int) $result['total']
-					);
-					?>
-				</p>
+				<div class="mms-toolbar-meta">
+					<p class="mms-toolbar-count">
+						<?php
+						printf(
+							/* translators: %d: number of companies */
+							esc_html( _n( '%d company found.', '%d companies found.', $result['total'], 'mms-membership' ) ),
+							(int) $result['total']
+						);
+						?>
+					</p>
+
+					<div class="mms-export">
+						<span class="mms-export-label"><?php esc_html_e( 'Export', 'mms-membership' ); ?></span>
+						<a class="mms-export-link" href="<?php echo esc_url( self::export_url( 'pdf', $filters ) ); ?>">PDF</a>
+						<a class="mms-export-link" href="<?php echo esc_url( self::export_url( 'xlsx', $filters ) ); ?>">XLSX</a>
+						<a class="mms-export-link" href="<?php echo esc_url( self::export_url( 'csv', $filters ) ); ?>">CSV</a>
+					</div>
+				</div>
 			</div>
 
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="mms-bulk-form">
@@ -1035,6 +1912,9 @@ class MMS_Admin_Applications {
 						$type_label = isset( $types[ $row->membership_type ] ) ? $types[ $row->membership_type ]['label'] : $row->membership_type;
 						$doc_total  = (int) $row->doc_total;
 						$doc_done   = (int) $row->doc_reviewed;
+						$is_archived = ! empty( $row->archived_at ) && '0000-00-00 00:00:00' !== $row->archived_at;
+						$can_delete_row = in_array( $row->status, array( MMS_Status::DRAFT, MMS_Status::EXPIRED ), true ) && empty( $row->member_user_id ) && 0 === (int) $row->pay_count;
+						$can_archive_row = MMS_Status::EXPIRED === $row->status && ! $is_archived && 0 === (int) $row->open_bill_count;
 						?>
 						<tr>
 							<td class="mms-col-check"><input type="checkbox" class="mms-check-row" name="application_ids[]" value="<?php echo (int) $row->id; ?>" aria-label="<?php echo esc_attr( sprintf( /* translators: %s: application reference */ __( 'Select application %s', 'mms-membership' ), '' !== (string) $row->reference ? $row->reference : '#' . (int) $row->id ) ); ?>" /></td>
@@ -1050,7 +1930,12 @@ class MMS_Admin_Applications {
 								<?php endif; ?>
 							</td>
 							<td><?php echo esc_html( $type_label ); ?></td>
-							<td><span class="mms-pill mms-status mms-status-<?php echo esc_attr( $row->status ); ?>"><?php echo esc_html( MMS_Status::label( $row->status ) ); ?></span></td>
+							<td>
+								<span class="mms-pill mms-status mms-status-<?php echo esc_attr( $row->status ); ?>"><?php echo esc_html( MMS_Status::label( $row->status ) ); ?></span>
+								<?php if ( $is_archived ) : ?>
+									<span class="mms-pill mms-status mms-status-archived"><?php esc_html_e( 'Archived', 'mms-membership' ); ?></span>
+								<?php endif; ?>
+							</td>
 							<td>
 								<?php
 								printf(
@@ -1067,6 +1952,14 @@ class MMS_Admin_Applications {
 									<a class="button button-small" href="<?php echo esc_url( $detail_url ); ?>"><?php esc_html_e( 'Review', 'mms-membership' ); ?></a>
 									<?php if ( ! empty( $row->membership_no ) && in_array( $row->status, array( MMS_Status::ACTIVE, MMS_Status::EXPIRED ), true ) ) : ?>
 										<a class="button button-small" href="<?php echo esc_url( self::certificate_url( (int) $row->id ) ); ?>"><?php esc_html_e( 'Certificate', 'mms-membership' ); ?></a>
+									<?php endif; ?>
+									<?php if ( $can_archive_row ) : ?>
+										<button type="submit" form="mms-list-archive" name="application_id" value="<?php echo (int) $row->id; ?>" class="button button-small" onclick="return confirm('<?php echo esc_js( __( 'Archive this expired company? It will be hidden from the directory, portal and renewals, but its records are kept.', 'mms-membership' ) ); ?>');"><?php esc_html_e( 'Archive', 'mms-membership' ); ?></button>
+									<?php elseif ( $is_archived ) : ?>
+										<button type="submit" form="mms-list-restore" name="application_id" value="<?php echo (int) $row->id; ?>" class="button button-small"><?php esc_html_e( 'Restore', 'mms-membership' ); ?></button>
+									<?php endif; ?>
+									<?php if ( $can_delete_row ) : ?>
+										<button type="submit" form="mms-list-delete" name="application_id" value="<?php echo (int) $row->id; ?>" class="button button-small mms-row-delete" onclick="return confirm('<?php echo esc_js( __( 'Delete this company permanently?', 'mms-membership' ) ); ?>');"><?php esc_html_e( 'Delete', 'mms-membership' ); ?></button>
 									<?php endif; ?>
 								</div>
 							</td>
@@ -1105,6 +1998,23 @@ class MMS_Admin_Applications {
 				</div></div>
 			<?php endif; ?>
 			</div>
+			</form>
+
+			<form id="mms-list-delete" class="mms-inline-delete-form" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="mms_delete_application" />
+				<?php wp_nonce_field( self::NONCE_DELETE ); ?>
+			</form>
+
+			<form id="mms-list-archive" class="mms-inline-delete-form" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="mms_archive_application" />
+				<input type="hidden" name="from" value="list" />
+				<?php wp_nonce_field( self::NONCE_ARCHIVE ); ?>
+			</form>
+
+			<form id="mms-list-restore" class="mms-inline-delete-form" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="mms_restore_application" />
+				<input type="hidden" name="from" value="list" />
+				<?php wp_nonce_field( self::NONCE_RESTORE ); ?>
 			</form>
 		</div>
 		<?php
@@ -1152,6 +2062,20 @@ class MMS_Admin_Applications {
 		$pay_kind = MMS_Payments::kind_for( $application );
 		$payments = MMS_Payments::for_application( $id );
 
+		$is_archived = MMS_Applications::is_archived( $application );
+		$can_archive = MMS_Applications::can_archive( $application );
+		$can_upgrade = MMS_Applications::can_upgrade( $application );
+		$types       = MMS_Membership_Types::get_types();
+		$previous_application = ! empty( $application['previous_application_id'] )
+			? MMS_Applications::get( (int) $application['previous_application_id'] )
+			: null;
+		$next_application = $wpdb->get_row( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->prepare(
+				'SELECT id, reference, status FROM ' . MMS_DB::table( MMS_DB::APPLICATION ) . ' WHERE previous_application_id = %d ORDER BY id DESC LIMIT 1',
+				$id
+			)
+		);
+
 		$member_user     = ! empty( $application['member_user_id'] )
 			? get_userdata( (int) $application['member_user_id'] )
 			: false;
@@ -1175,8 +2099,8 @@ class MMS_Admin_Applications {
 			}
 		}
 
-		if ( MMS_Status::APPROVED_UNPAID === $application['status'] && ! MMS_Payments::pending_invoice( $id, MMS_Payments::KIND_INITIAL ) ) {
-			MMS_Payments::ensure_invoice( $application, $meta, $type, MMS_Payments::KIND_INITIAL );
+		if ( MMS_Status::APPROVED_UNPAID === $application['status'] && '' !== $pay_kind && ! MMS_Payments::pending_invoice( $id, $pay_kind ) ) {
+			MMS_Payments::ensure_invoice( $application, $meta, $type, $pay_kind );
 			$payments = MMS_Payments::for_application( $id );
 		}
 
@@ -1207,10 +2131,27 @@ class MMS_Admin_Applications {
 							· <?php echo esc_html( (int) $type['duration_months'] . ' ' . __( 'months', 'mms-membership' ) ); ?>
 						<?php endif; ?>
 					</p>
+					<p class="mms-hero-sub">
+						<span class="mms-pill mms-status mms-status-<?php echo esc_attr( $application['status'] ); ?>"><?php echo esc_html( MMS_Status::label( $application['status'] ) ); ?></span>
+						<?php if ( $is_archived ) : ?>
+							<span class="mms-pill mms-status mms-status-archived"><?php esc_html_e( 'Archived', 'mms-membership' ); ?></span>
+						<?php endif; ?>
+						<?php if ( $previous_application ) : ?>
+							· <?php esc_html_e( 'Previous:', 'mms-membership' ); ?>
+							<a href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE, 'application' => (int) $previous_application['id'] ), admin_url( 'admin.php' ) ) ); ?>"><?php echo esc_html( '' !== (string) $previous_application['reference'] ? $previous_application['reference'] : '#' . (int) $previous_application['id'] ); ?></a>
+						<?php endif; ?>
+						<?php if ( $next_application ) : ?>
+							· <?php esc_html_e( 'Replaced by:', 'mms-membership' ); ?>
+							<a href="<?php echo esc_url( add_query_arg( array( 'page' => self::PAGE, 'application' => (int) $next_application->id ), admin_url( 'admin.php' ) ) ); ?>"><?php echo esc_html( '' !== (string) $next_application->reference ? $next_application->reference : '#' . (int) $next_application->id ); ?></a>
+						<?php endif; ?>
+					</p>
 				</div>
 				<div class="mms-hero-actions">
 					<?php if ( '' !== $certificate_url ) : ?>
 						<a class="mms-btn mms-btn-primary" href="<?php echo esc_url( $certificate_url ); ?>"><span class="dashicons dashicons-media-document" aria-hidden="true"></span><?php esc_html_e( 'Download certificate', 'mms-membership' ); ?></a>
+					<?php endif; ?>
+					<?php if ( $member_user && current_user_can( MMS_Admin_Members::CAPABILITY ) ) : ?>
+						<a class="mms-btn mms-btn-ghost" href="<?php echo esc_url( admin_url( 'admin.php?page=' . MMS_Admin_Members::PAGE . '&user=' . $member_user->ID . '&application=' . $id ) ); ?>"><span class="dashicons dashicons-edit" aria-hidden="true"></span><?php esc_html_e( 'Edit member details', 'mms-membership' ); ?></a>
 					<?php endif; ?>
 					<a class="mms-btn mms-btn-ghost" href="<?php echo esc_url( $back_url ); ?>"><span class="dashicons dashicons-arrow-left-alt2" aria-hidden="true"></span><?php esc_html_e( 'All companies', 'mms-membership' ); ?></a>
 				</div>
@@ -1238,12 +2179,16 @@ class MMS_Admin_Applications {
 				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'The invoice could not be found or created.', 'mms-membership' ); ?></p></div>
 			<?php elseif ( 'payment_invalid' === $message ) : ?>
 				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'Check the payment amount and date, then try again.', 'mms-membership' ); ?></p></div>
-			<?php elseif ( 'member_password_saved' === $message ) : ?>
-				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'The password was changed and the new login details were emailed to the member.', 'mms-membership' ); ?></p></div>
-			<?php elseif ( 'member_password_email_failed' === $message ) : ?>
-				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'The password was changed, but the email could not be sent. Share the new password with the member through a secure channel.', 'mms-membership' ); ?></p></div>
-			<?php elseif ( 'member_password_short' === $message ) : ?>
-				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'The new password must be at least 8 characters long.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'password_reset_queued' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'A one-time password reset email was queued for the registered account email.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'password_reset_throttled' === $message ) : ?>
+				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'Please wait one minute before requesting another password reset email.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'password_reset_already_queued' === $message ) : ?>
+				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'A password reset email is already active for this account.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'password_reset_cooldown' === $message ) : ?>
+				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'A reset email was sent recently. Please wait five minutes before sending another.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'password_reset_invalid_email' === $message || 'password_reset_failed' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'The reset email could not be queued. Check the registered account email and mail configuration.', 'mms-membership' ); ?></p></div>
 			<?php elseif ( 'member_password_no_account' === $message ) : ?>
 				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'No member account is linked to this company, so the password could not be changed.', 'mms-membership' ); ?></p></div>
 			<?php elseif ( 'member_password_admin' === $message ) : ?>
@@ -1259,7 +2204,7 @@ class MMS_Admin_Applications {
 			<?php elseif ( 'member_account_invalid' === $message ) : ?>
 				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'Enter a valid account email address to create the member account.', 'mms-membership' ); ?></p></div>
 			<?php elseif ( 'member_account_exists' === $message ) : ?>
-				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company already has a linked member account. Use the reset password form below it.', 'mms-membership' ); ?></p></div>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company already has a linked member account. Manage it from Member Accounts or use the reset link action below.', 'mms-membership' ); ?></p></div>
 			<?php elseif ( 'member_account_updated' === $message ) : ?>
 				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'Member account details saved.', 'mms-membership' ); ?></p></div>
 			<?php elseif ( 'member_account_email_taken' === $message ) : ?>
@@ -1286,6 +2231,26 @@ class MMS_Admin_Applications {
 				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company is not linked to any member account, so there is nothing to unlink.', 'mms-membership' ); ?></p></div>
 			<?php elseif ( 'member_unlink_admin' === $message ) : ?>
 				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'Administrator accounts cannot be unlinked from this screen.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'delete_blocked' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company cannot be deleted. Only drafts or expired companies without payments or a member account can be deleted.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'delete_missing' === $message ) : ?>
+				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'The application no longer exists.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'archived' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'Company archived. It is hidden from the directory, member portal and renewals.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'restored' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'Company restored from the archive.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'archive_blocked' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company cannot be archived. Only expired companies without a pending bill can be archived.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'archive_missing' === $message || 'restore_missing' === $message ) : ?>
+				<div class="notice notice-warning is-dismissible"><p><?php esc_html_e( 'The application no longer exists.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'restore_invalid' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'This company is not archived.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'upgrade_created' === $message ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'New application created for the membership type change. Record the payment to activate the new term.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'upgrade_blocked' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'The membership type cannot be changed while a bill is pending, or the company is not active or expired.', 'mms-membership' ); ?></p></div>
+			<?php elseif ( 'upgrade_invalid' === $message ) : ?>
+				<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'Choose a valid, different membership type.', 'mms-membership' ); ?></p></div>
 			<?php endif; ?>
 
 			<div class="mms-detail-summary">
@@ -1489,27 +2454,21 @@ class MMS_Admin_Applications {
 							</div>
 						</form>
 
+					<?php if ( current_user_can( MMS_Admin_Members::CAPABILITY ) && ! MMS_Members::is_staff_account( $member_user ) ) : ?>
 						<form class="mms-member-password-form mms-member-reset-form" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 							<input type="hidden" name="action" value="mms_admin_member_password" />
 							<input type="hidden" name="application_id" value="<?php echo (int) $application['id']; ?>" />
 							<?php wp_nonce_field( self::NONCE_PASSWORD ); ?>
 
 							<h3><?php esc_html_e( 'Reset password', 'mms-membership' ); ?></h3>
-							<p class="mms-muted"><?php esc_html_e( 'Keep the generated password, or type a new one. The password is saved immediately and emailed to the member together with their username.', 'mms-membership' ); ?></p>
-
-							<div class="mms-form-field">
-								<label for="mms-member-password"><?php esc_html_e( 'New password', 'mms-membership' ); ?> <span class="mms-req">*</span></label>
-								<div class="mms-password-row">
-									<input type="text" id="mms-member-password" name="new_password" value="<?php echo esc_attr( $member_password ); ?>" autocomplete="new-password" spellcheck="false" minlength="8" maxlength="200" required />
-									<button type="button" class="mms-btn mms-btn-outline mms-generate-member-password"><?php esc_html_e( 'Generate', 'mms-membership' ); ?></button>
-								</div>
-								<span class="mms-form-hint"><?php esc_html_e( 'At least 8 characters. The member can change this password after signing in.', 'mms-membership' ); ?></span>
-							</div>
+							<p class="mms-muted"><?php esc_html_e( 'Queue a one-time password reset link for the registered account email. The current password is not changed until the member chooses a new one.', 'mms-membership' ); ?></p>
 
 							<div class="mms-form-actions">
-								<button type="submit" class="mms-btn mms-btn-primary"><?php esc_html_e( 'Save password & email member', 'mms-membership' ); ?></button>
+								<button type="submit" class="mms-btn mms-btn-primary"><?php esc_html_e( 'Queue reset link email', 'mms-membership' ); ?></button>
+								<a class="mms-btn mms-btn-outline" href="<?php echo esc_url( admin_url( 'admin.php?page=' . MMS_Admin_Password_Resets::PAGE ) ); ?>"><?php esc_html_e( 'View reset queue', 'mms-membership' ); ?></a>
 							</div>
 						</form>
+					<?php endif; ?>
 
 						<div class="mms-member-links">
 							<h3><?php esc_html_e( 'Companies on this account', 'mms-membership' ); ?></h3>
@@ -1833,6 +2792,84 @@ class MMS_Admin_Applications {
 						<?php endforeach; ?>
 					</tbody>
 				</table>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( $can_upgrade ) : ?>
+				<h2 class="mms-section-title"><?php esc_html_e( 'Change membership type', 'mms-membership' ); ?></h2>
+				<div class="mms-card">
+					<p><?php esc_html_e( 'A new linked application is created with the full fee of the new type and a fresh 12-month term starting on payment. Company details and documents are copied; the remaining term of the current membership is not carried over.', 'mms-membership' ); ?></p>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" onsubmit="return confirm('<?php echo esc_js( __( 'Create a new application for this membership type change?', 'mms-membership' ) ); ?>');">
+						<input type="hidden" name="action" value="mms_change_membership_type" />
+						<input type="hidden" name="application_id" value="<?php echo (int) $application['id']; ?>" />
+						<?php wp_nonce_field( self::NONCE_UPGRADE ); ?>
+						<div class="mms-form-field">
+							<label for="mms-new-membership-type"><?php esc_html_e( 'New membership type', 'mms-membership' ); ?> <span class="mms-req">*</span></label>
+							<select id="mms-new-membership-type" name="membership_type" required>
+								<option value=""><?php esc_html_e( 'Select a type', 'mms-membership' ); ?></option>
+								<?php foreach ( $types as $slug => $definition ) : ?>
+									<?php if ( $slug === $application['membership_type'] ) : ?>
+										<?php continue; ?>
+									<?php endif; ?>
+									<option value="<?php echo esc_attr( $slug ); ?>">
+										<?php
+										echo esc_html(
+											sprintf(
+												/* translators: 1: type name, 2: fee, 3: currency */
+												__( '%1$s — %2$s %3$s', 'mms-membership' ),
+												$definition['label'],
+												number_format_i18n( (float) $definition['fee'], 2 ),
+												$definition['currency']
+											)
+										);
+										?>
+									</option>
+								<?php endforeach; ?>
+							</select>
+						</div>
+						<div class="mms-form-actions">
+							<button type="submit" class="mms-btn mms-btn-primary"><?php esc_html_e( 'Create change application', 'mms-membership' ); ?></button>
+						</div>
+					</form>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( $can_archive ) : ?>
+				<h2 class="mms-section-title"><?php esc_html_e( 'Archive company', 'mms-membership' ); ?></h2>
+				<div class="mms-card">
+					<p><?php esc_html_e( 'Archiving hides this expired company from the public directory, member portal and renewals. Payment, invoice, certificate and log records are kept for finance and audit, and the company can be restored later.', 'mms-membership' ); ?></p>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" onsubmit="return confirm('<?php echo esc_js( __( 'Archive this expired company?', 'mms-membership' ) ); ?>');">
+						<input type="hidden" name="action" value="mms_archive_application" />
+						<input type="hidden" name="application_id" value="<?php echo (int) $application['id']; ?>" />
+						<?php wp_nonce_field( self::NONCE_ARCHIVE ); ?>
+						<button type="submit" class="mms-btn mms-btn-ghost"><span class="dashicons dashicons-archive" aria-hidden="true"></span><?php esc_html_e( 'Archive company', 'mms-membership' ); ?></button>
+					</form>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( $is_archived ) : ?>
+				<h2 class="mms-section-title"><?php esc_html_e( 'Archived company', 'mms-membership' ); ?></h2>
+				<div class="mms-card">
+					<p><?php esc_html_e( 'This company is archived and hidden from the directory, member portal and renewals. Restore it to make it visible again.', 'mms-membership' ); ?></p>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+						<input type="hidden" name="action" value="mms_restore_application" />
+						<input type="hidden" name="application_id" value="<?php echo (int) $application['id']; ?>" />
+						<?php wp_nonce_field( self::NONCE_RESTORE ); ?>
+						<button type="submit" class="mms-btn mms-btn-primary"><span class="dashicons dashicons-undo" aria-hidden="true"></span><?php esc_html_e( 'Restore company', 'mms-membership' ); ?></button>
+					</form>
+				</div>
+			<?php endif; ?>
+
+			<?php if ( MMS_Applications::can_delete( $application ) ) : ?>
+				<h2 class="mms-section-title"><?php esc_html_e( 'Delete permanently', 'mms-membership' ); ?></h2>
+				<div class="mms-card mms-danger-zone">
+					<p><?php esc_html_e( 'This draft or expired company has no payments or member account. Deleting it also removes its uploaded documents and activity history. This cannot be undone; archive expired companies with history instead.', 'mms-membership' ); ?></p>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" onsubmit="return confirm('<?php echo esc_js( __( 'Delete this company permanently?', 'mms-membership' ) ); ?>');">
+						<input type="hidden" name="action" value="mms_delete_application" />
+						<input type="hidden" name="application_id" value="<?php echo (int) $application['id']; ?>" />
+						<?php wp_nonce_field( self::NONCE_DELETE ); ?>
+						<button type="submit" class="mms-btn mms-btn-danger"><span class="dashicons dashicons-trash" aria-hidden="true"></span><?php esc_html_e( 'Delete permanently', 'mms-membership' ); ?></button>
+					</form>
 				</div>
 			<?php endif; ?>
 		</div>

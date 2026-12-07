@@ -590,6 +590,9 @@ class MMS_Admin_Company {
 					'application_id'  => $app_id,
 					'invoice_no'      => $reference . '-1',
 					'amount'          => $fee,
+					'base_amount'     => $fee,
+					'transaction_fee' => 0.00,
+					'fee_bearer'      => 'none',
 					'currency'        => $currency,
 					'status'          => 'paid',
 					'kind'            => MMS_Payments::KIND_INITIAL,
@@ -604,7 +607,7 @@ class MMS_Admin_Company {
 					'created_at'      => $now,
 					'updated_at'      => $now,
 				),
-				array( '%d', '%s', '%f', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
+				array( '%d', '%s', '%f', '%f', '%f', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
 			);
 
 			MMS_Applications::log(

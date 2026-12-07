@@ -26,7 +26,7 @@ class MMS_Admin {
 	 *
 	 * @var array<int,string>
 	 */
-	private $pages = array( 'toplevel_page_mms-membership', 'mms_page_mms-settings', 'mms_page_mms-applications', 'mms_page_mms-renewals', 'mms_page_mms-company-new', 'mms_page_mms-logs' );
+	private $pages = array( 'toplevel_page_mms-membership', 'mms_page_mms-settings', 'mms_page_mms-applications', 'mms_page_mms-members', 'mms_page_mms-password-resets', 'mms_page_mms-bulk-email', 'mms-membership_page_mms-bulk-email', 'mms_page_mms-renewals', 'mms_page_mms-company-new', 'mms_page_mms-import', 'mms_page_mms-logs', 'mms_page_mms-finance' );
 
 	/**
 	 * Get the instance.
@@ -46,17 +46,29 @@ class MMS_Admin {
 	 */
 	private function __construct() {
 		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-settings.php';
+		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-members.php';
+		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-password-resets.php';
+		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-bulk-email.php';
 		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-applications.php';
 		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-renewals.php';
 		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-company.php';
+		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-import.php';
 		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-logs.php';
+		require_once MMS_MEMBERSHIP_DIR . 'admin/class-mms-admin-finance.php';
 
 		MMS_Admin_Applications::init();
+		MMS_Admin_Members::init();
+		MMS_Admin_Password_Resets::init();
+		MMS_Admin_Bulk_Email::init();
 		MMS_Admin_Company::init();
+		MMS_Admin_Import::init();
+		MMS_Admin_Finance::init();
+		MMS_Admin_Renewals::init();
 
 		add_action( 'admin_menu', array( $this, 'register_menu' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
 		add_action( 'admin_post_mms_save_settings', array( 'MMS_Settings', 'handle_save' ) );
+		add_action( 'wp_ajax_mms_preview_email', array( 'MMS_Settings', 'ajax_preview_email' ) );
 	}
 
 	/**
@@ -95,6 +107,33 @@ class MMS_Admin {
 
 		add_submenu_page(
 			'mms-membership',
+			__( 'MMS Member Accounts', 'mms-membership' ),
+			__( 'Member Accounts', 'mms-membership' ),
+			MMS_Admin_Members::CAPABILITY,
+			MMS_Admin_Members::PAGE,
+			array( 'MMS_Admin_Members', 'render' )
+		);
+
+		add_submenu_page(
+			'mms-membership',
+			__( 'MMS Password Reset Links', 'mms-membership' ),
+			__( 'Reset Links', 'mms-membership' ),
+			MMS_Admin_Password_Resets::CAPABILITY,
+			MMS_Admin_Password_Resets::PAGE,
+			array( 'MMS_Admin_Password_Resets', 'render' )
+		);
+
+		add_submenu_page(
+			'mms-membership',
+			__( 'MMS Bulk Email', 'mms-membership' ),
+			__( 'Bulk Email', 'mms-membership' ),
+			MMS_Admin_Bulk_Email::CAPABILITY,
+			MMS_Admin_Bulk_Email::PAGE,
+			array( 'MMS_Admin_Bulk_Email', 'render' )
+		);
+
+		add_submenu_page(
+			'mms-membership',
 			__( 'MMS Add Company', 'mms-membership' ),
 			__( 'Add company', 'mms-membership' ),
 			'mms_review_application',
@@ -104,11 +143,29 @@ class MMS_Admin {
 
 		add_submenu_page(
 			'mms-membership',
+			__( 'MMS Import Members', 'mms-membership' ),
+			__( 'Import members', 'mms-membership' ),
+			MMS_Admin_Import::CAPABILITY,
+			MMS_Admin_Import::PAGE,
+			array( 'MMS_Admin_Import', 'render' )
+		);
+
+		add_submenu_page(
+			'mms-membership',
 			__( 'MMS Renewals & Expiry', 'mms-membership' ),
 			__( 'Renewals', 'mms-membership' ),
 			'mms_review_application',
 			MMS_Admin_Renewals::PAGE,
 			array( 'MMS_Admin_Renewals', 'render' )
+		);
+
+		add_submenu_page(
+			'mms-membership',
+			__( 'MMS Finance', 'mms-membership' ),
+			__( 'Finance', 'mms-membership' ),
+			'mms_review_application',
+			MMS_Admin_Finance::PAGE,
+			array( 'MMS_Admin_Finance', 'render' )
 		);
 
 		add_submenu_page(
@@ -161,6 +218,40 @@ class MMS_Admin {
 			true
 		);
 
+		if ( 'mms_page_mms-settings' === $hook ) {
+			wp_enqueue_media();
+			wp_enqueue_style(
+				'mms-ai-chat-admin',
+				MMS_MEMBERSHIP_URL . 'assets/css/mms-ai-chat-admin.css',
+				array( 'mms-dashboard' ),
+				MMS_MEMBERSHIP_VERSION
+			);
+			wp_enqueue_script(
+				'mms-ai-chat-admin',
+				MMS_MEMBERSHIP_URL . 'assets/js/mms-ai-chat-admin.js',
+				array(),
+				MMS_MEMBERSHIP_VERSION,
+				true
+			);
+			wp_localize_script(
+				'mms-ai-chat-admin',
+				'mmsAiAdmin',
+				array(
+					'ajaxUrl' => admin_url( 'admin-ajax.php' ),
+					'nonce'   => wp_create_nonce( MMS_AI_Chat::TEST_NONCE ),
+					'strings' => array(
+						'testing' => __( 'Testing Groq connection…', 'mms-membership' ),
+						'test'    => __( 'Test connection', 'mms-membership' ),
+						'failure' => __( 'Connection test failed.', 'mms-membership' ),
+					),
+				)
+			);
+		}
+
+		if ( false !== strpos( $hook, MMS_Admin_Bulk_Email::PAGE ) ) {
+			wp_enqueue_media();
+		}
+
 		wp_localize_script(
 			'mms-admin',
 			'mmsAdmin',
@@ -168,7 +259,11 @@ class MMS_Admin {
 				'ajaxUrl'       => admin_url( 'admin-ajax.php' ),
 				'usernameNonce' => wp_create_nonce( 'mms_check_username' ),
 				'checkingText'  => __( 'Checking availability…', 'mms-membership' ),
-				'errorText'     => __( 'Availability could not be checked. Try again.', 'mms-membership' ),
+				'errorText'      => __( 'Availability could not be checked. Try again.', 'mms-membership' ),
+				'bulkEmailNonce' => wp_create_nonce( MMS_Admin_Bulk_Email::AJAX_NONCE ),
+				'emailPreviewNonce' => wp_create_nonce( MMS_Settings::PREVIEW_NONCE ),
+				'previewLoading' => __( 'Preparing preview…', 'mms-membership' ),
+				'testLoading'    => __( 'Sending test email…', 'mms-membership' ),
 			)
 		);
 	}
@@ -183,6 +278,16 @@ class MMS_Admin {
 			wp_die( esc_html__( 'You do not have permission to view this page.', 'mms-membership' ) );
 		}
 
+		$plugin_updates = get_site_transient( 'update_plugins' );
+		$plugin_file    = plugin_basename( MMS_MEMBERSHIP_FILE );
+		$plugin_update  = is_object( $plugin_updates ) && isset( $plugin_updates->response[ $plugin_file ] )
+			? $plugin_updates->response[ $plugin_file ]
+			: null;
+		$has_update     = is_object( $plugin_update )
+			&& ! empty( $plugin_update->new_version )
+			&& version_compare( (string) $plugin_update->new_version, MMS_MEMBERSHIP_VERSION, '>' );
+		$can_update     = current_user_can( is_multisite() ? 'manage_network_plugins' : 'update_plugins' );
+
 		global $wpdb;
 
 		$types      = MMS_Membership_Types::get_types();
@@ -192,7 +297,7 @@ class MMS_Admin {
 		$statuses   = MMS_Status::all();
 
 		$counts = array_fill_keys( array_keys( $statuses ), 0 );
-		$rows   = $wpdb->get_results( "SELECT status, COUNT(*) AS total FROM {$app_table} GROUP BY status", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$rows   = $wpdb->get_results( "SELECT status, COUNT(*) AS total FROM {$app_table} WHERE archived_at IS NULL GROUP BY status", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
 		foreach ( (array) $rows as $row ) {
 			if ( isset( $counts[ $row['status'] ] ) ) {
@@ -215,7 +320,7 @@ class MMS_Admin {
 		$pending    = (int) $counts[ MMS_Status::SUBMITTED ] + (int) $counts[ MMS_Status::UNDER_REVIEW ];
 		$unpaid     = (int) $counts[ MMS_Status::APPROVED_UNPAID ];
 
-		$recent = $wpdb->get_results( "SELECT a.*, m.company_name, m.company_reg_no, m.pic_name, m.pic_email FROM {$app_table} a LEFT JOIN {$meta_table} m ON m.application_id = a.id ORDER BY COALESCE(a.submitted_at, a.created_at) DESC, a.id DESC LIMIT 300" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$recent = $wpdb->get_results( "SELECT a.*, m.company_name, m.company_reg_no, m.pic_name, m.pic_email FROM {$app_table} a LEFT JOIN {$meta_table} m ON m.application_id = a.id WHERE a.archived_at IS NULL ORDER BY COALESCE(a.submitted_at, a.created_at) DESC, a.id DESC LIMIT 300" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
 		$recent = is_array( $recent ) ? $recent : array();
 
@@ -352,6 +457,29 @@ class MMS_Admin {
 					</a>
 				</div>
 			</div>
+
+			<?php if ( $has_update ) : ?>
+				<div class="notice notice-warning is-dismissible">
+					<p>
+						<strong><?php esc_html_e( 'New Update Available', 'mms-membership' ); ?></strong>
+						<?php
+						printf(
+							/* translators: 1: available plugin version, 2: installed plugin version */
+							esc_html__( 'MMS Membership %1$s is ready to install. You are running version %2$s.', 'mms-membership' ),
+							esc_html( (string) $plugin_update->new_version ),
+							esc_html( MMS_MEMBERSHIP_VERSION )
+						);
+						?>
+						<?php if ( $can_update ) : ?>
+							<a class="button button-primary" href="<?php echo esc_url( is_multisite() ? network_admin_url( 'plugins.php?plugin_status=upgrade' ) : self_admin_url( 'plugins.php?plugin_status=upgrade' ) ); ?>">
+								<?php esc_html_e( 'Review and update', 'mms-membership' ); ?>
+							</a>
+						<?php else : ?>
+							<?php esc_html_e( 'Please contact your site administrator to update.', 'mms-membership' ); ?>
+						<?php endif; ?>
+					</p>
+				</div>
+			<?php endif; ?>
 
 			<div class="mms-stat-grid">
 				<?php
@@ -965,7 +1093,7 @@ class MMS_Admin {
 	 * @param array<int,int|float> $series Values, oldest first.
 	 * @return array<string,mixed>
 	 */
-	private static function bar_chart( $series ) {
+	public static function bar_chart( $series ) {
 		$width      = 640;
 		$height     = 230;
 		$pad_left   = 56;

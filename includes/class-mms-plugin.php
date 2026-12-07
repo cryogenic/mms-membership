@@ -41,8 +41,12 @@ class MMS_Plugin {
 		add_action( 'init', array( $this, 'load_textdomain' ) );
 		add_action( 'admin_init', array( 'MMS_Install', 'maybe_upgrade_locked' ) );
 
+		MMS_Emails::init();
 		MMS_Renewals::init();
 		MMS_Billing::init();
+		MMS_Password_Reset_Queue::init();
+		MMS_Bulk_Email_Queue::init();
+	MMS_AI_Chat::init();
 
 		// Public side is always loaded: it also handles admin-post.php submissions
 		// (front-end form posts run with is_admin() === true).

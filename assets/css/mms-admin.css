@@ -126,6 +126,12 @@
 	color: #1a6b2b;
 }
 
+.mms-status-superseded,
+.mms-status-archived {
+	background: #f0f0f1;
+	color: #50575e;
+}
+
 .mms-applications-table td {
 	vertical-align: middle;
 }

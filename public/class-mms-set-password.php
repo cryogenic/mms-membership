@@ -136,13 +136,19 @@ class MMS_Set_Password {
 			exit;
 		}
 
+		$user = MMS_Members::consume_token( $login, $key );
+		if ( is_wp_error( $user ) ) {
+			wp_safe_redirect( $this->page_url() );
+			exit;
+		}
+
 		MMS_Members::set_password( $user, $password );
 
 		wp_safe_redirect(
 			add_query_arg(
 				array(
 					'mms_pw'    => 'done',
-					'mms_login' => rawurlencode( $user->user_login ),
+					'mms_login' => $user->user_login,
 				),
 				$this->page_url()
 			)

@@ -180,7 +180,7 @@ class MMS_Directory {
 					m.company_name, m.company_reg_no, m.company_address, m.company_phone
 				FROM {$application} a
 				INNER JOIN {$meta} m ON m.application_id = a.id
-				WHERE a.id = %d AND a.status IN (%s, %s)",
+				WHERE a.id = %d AND a.status IN (%s, %s) AND a.archived_at IS NULL",
 				(int) $member_id,
 				MMS_Status::ACTIVE,
 				MMS_Status::EXPIRED
@@ -200,7 +200,7 @@ class MMS_Directory {
 	private static function list_where( $search ) {
 		global $wpdb;
 
-		$where  = 'a.status IN (%s, %s)';
+		$where  = 'a.status IN (%s, %s) AND a.archived_at IS NULL';
 		$params = array( MMS_Status::ACTIVE, MMS_Status::EXPIRED );
 
 		if ( '' !== $search ) {

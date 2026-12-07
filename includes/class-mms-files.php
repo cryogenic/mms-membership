@@ -183,4 +183,39 @@ class MMS_Files {
 			'file_size'     => (int) $file['size'],
 		);
 	}
+
+	/**
+	 * Copy a stored document into another application folder.
+	 *
+	 * @param string $stored_path    Source path relative to wp-content/uploads.
+	 * @param int    $application_id Target application ID.
+	 * @param string $doc_key        Document type key (used as file name).
+	 * @return string New stored path, or an empty string on failure.
+	 */
+	public static function copy( $stored_path, $application_id, $doc_key ) {
+		$source = self::absolute_path( $stored_path );
+
+		if ( '' === $source ) {
+			return '';
+		}
+
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+
+		$uploads = wp_upload_dir();
+		$dir     = trailingslashit( $uploads['basedir'] ) . 'mms-documents/' . (int) $application_id;
+
+		if ( ! wp_mkdir_p( $dir ) ) {
+			return '';
+		}
+
+		$extension = pathinfo( $source, PATHINFO_EXTENSION );
+		$filename  = wp_unique_filename( $dir, sanitize_file_name( $doc_key . ( '' !== $extension ? '.' . $extension : '' ) ) );
+		$target    = trailingslashit( $dir ) . $filename;
+
+		if ( ! copy( $source, $target ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.copy_copy
+			return '';
+		}
+
+		return ltrim( str_replace( wp_normalize_path( $uploads['basedir'] ), '', wp_normalize_path( $target ) ), '/' );
+	}
 }

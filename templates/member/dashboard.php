@@ -24,6 +24,7 @@
  * @var array       $mms_payments         Payment rows, newest first.
  * @var array|null  $mms_pay_open         Latest pending bill matching the open payment kind.
  * @var string      $mms_pay_kind         Open payment kind (initial, renewal or empty).
+ * @var array|null  $mms_checkout         Itemised current checkout amount.
  * @var bool        $mms_pay_enabled      Whether ToyyibPay is enabled.
  * @var array       $mms_pay_statuses     Payment status labels.
  * @var string      $mms_pay_state        Payment return state code.
@@ -306,6 +307,18 @@ $mms_registration_url = isset( $mms_registration_url ) ? $mms_registration_url :
 			<p class="mms-muted"><?php esc_html_e( 'You will be redirected to ToyyibPay to pay by online banking (FPX) or card. Your membership activates automatically once payment is confirmed.', 'mms-membership' ); ?></p>
 			<?php
 		};
+		$mms_render_checkout_summary = static function () use ( $mms_checkout ) {
+			if ( ! $mms_checkout ) {
+				return;
+			}
+			?>
+			<div class="mms-portal-checkout" aria-label="<?php esc_attr_e( 'Checkout summary', 'mms-membership' ); ?>">
+				<div><span><?php esc_html_e( 'Membership Fee', 'mms-membership' ); ?></span><strong><?php echo esc_html( MMS_Payments::format_amount( $mms_checkout['base_amount'], $mms_checkout['currency'] ) ); ?></strong></div>
+				<div><span><?php esc_html_e( 'Transaction Fee', 'mms-membership' ); ?></span><strong><?php echo esc_html( MMS_Payments::format_amount( $mms_checkout['transaction_fee'], $mms_checkout['currency'] ) ); ?></strong></div>
+				<div class="mms-portal-checkout-total"><span><?php esc_html_e( 'Total', 'mms-membership' ); ?></span><strong><?php echo esc_html( MMS_Payments::format_amount( $mms_checkout['total'], $mms_checkout['currency'] ) ); ?></strong></div>
+			</div>
+			<?php
+		};
 		?>
 
 		<div class="mms-portal-grid">
@@ -318,17 +331,10 @@ $mms_registration_url = isset( $mms_registration_url ) ? $mms_registration_url :
 						<div class="mms-portal-paybox">
 							<div class="mms-portal-paybox-head">
 								<span class="mms-portal-paybox-label"><?php esc_html_e( 'Amount due', 'mms-membership' ); ?></span>
-								<strong class="mms-portal-paybox-amount"><?php echo esc_html( $mms_fee ); ?></strong>
+								<strong class="mms-portal-paybox-amount"><?php echo esc_html( $mms_checkout ? MMS_Payments::format_amount( $mms_checkout['total'], $mms_checkout['currency'] ) : $mms_fee ); ?></strong>
 							</div>
-							<p>
-								<?php
-								printf(
-									/* translators: %s: formatted fee */
-									esc_html__( 'Your application is approved. Pay %s to activate your membership.', 'mms-membership' ),
-									esc_html( $mms_fee )
-								);
-								?>
-							</p>
+							<?php $mms_render_checkout_summary(); ?>
+							<p><?php esc_html_e( 'Your application is approved. Complete the payment below to activate your membership.', 'mms-membership' ); ?></p>
 							<?php $mms_render_pay_button( $mms_pay_open ? __( 'Continue payment', 'mms-membership' ) : __( 'Pay now', 'mms-membership' ) ); ?>
 							<?php if ( $mms_open_invoice ) : ?>
 								<div class="mms-portal-actions">
@@ -351,6 +357,7 @@ $mms_registration_url = isset( $mms_registration_url ) ? $mms_registration_url :
 							<?php if ( $mms_pay_open ) : ?>
 								<p class="mms-muted"><?php esc_html_e( 'A renewal payment is awaiting completion.', 'mms-membership' ); ?></p>
 							<?php endif; ?>
+							<?php $mms_render_checkout_summary(); ?>
 							<?php $mms_render_pay_button( $mms_pay_open ? __( 'Continue renewal payment', 'mms-membership' ) : __( 'Renew membership', 'mms-membership' ) ); ?>
 						<?php else : ?>
 							<p class="mms-portal-ok"><?php esc_html_e( 'Payment received — your membership is active.', 'mms-membership' ); ?></p>
@@ -394,6 +401,7 @@ $mms_registration_url = isset( $mms_registration_url ) ? $mms_registration_url :
 						<?php if ( $mms_pay_open ) : ?>
 							<p class="mms-muted"><?php esc_html_e( 'A renewal payment is awaiting completion.', 'mms-membership' ); ?></p>
 						<?php endif; ?>
+						<?php $mms_render_checkout_summary(); ?>
 						<?php $mms_render_pay_button( $mms_pay_open ? __( 'Continue renewal payment', 'mms-membership' ) : __( 'Renew membership', 'mms-membership' ) ); ?>
 						<?php if ( ! empty( $mms_certificate_url ) ) : ?>
 							<div class="mms-portal-actions">

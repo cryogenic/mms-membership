@@ -22,6 +22,7 @@ class MMS_Status {
 	const APPROVED_UNPAID = 'approved_unpaid';
 	const ACTIVE          = 'active';
 	const EXPIRED         = 'expired';
+	const SUPERSEDED      = 'superseded';
 
 	/**
 	 * All valid application statuses.
@@ -38,6 +39,7 @@ class MMS_Status {
 			self::APPROVED_UNPAID => __( 'Approved — payment pending', 'mms-membership' ),
 			self::ACTIVE          => __( 'Active', 'mms-membership' ),
 			self::EXPIRED         => __( 'Expired', 'mms-membership' ),
+			self::SUPERSEDED      => __( 'Superseded', 'mms-membership' ),
 		);
 	}
 

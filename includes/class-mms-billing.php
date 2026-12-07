@@ -244,6 +244,8 @@ class MMS_Billing {
 		self::draw_billed_to( $pdf, $application, $meta );
 
 		$period = self::period_label( $application, $payment, $type );
+		$pricing = MMS_Payments::payment_breakdown( $payment );
+		$has_fee = $pricing['transaction_fee'] > 0;
 		$pdf->SetDrawColor( 226, 232, 240 );
 		$pdf->SetLineWidth( 0.3 );
 		$pdf->Line( 18, 110, 192, 110 );
@@ -275,21 +277,31 @@ class MMS_Billing {
 		$pdf->SetFont( 'Helvetica', 'B', 11 );
 		$pdf->SetTextColor( 26, 22, 84 );
 		$pdf->SetXY( 150, 127 );
-		$pdf->Cell( 42, 6, self::money( $payment['amount'], $payment['currency'] ), 0, 0, 'R' );
+		$pdf->Cell( 42, 6, self::money( $pricing['base_amount'], $payment['currency'] ), 0, 0, 'R' );
 
+		if ( $has_fee ) {
+			$pdf->SetFont( 'Helvetica', '', 9 );
+			$pdf->SetTextColor( 55, 63, 75 );
+			$pdf->SetXY( 21, 138 );
+			$pdf->Cell( 88, 5, 'ToyyibPay transaction fee', 0, 0, 'L' );
+			$pdf->SetXY( 150, 137 );
+			$pdf->Cell( 42, 5, self::money( $pricing['transaction_fee'], $payment['currency'] ), 0, 0, 'R' );
+		}
+
+		$divider_y = $has_fee ? 149 : 142;
 		$pdf->SetDrawColor( 226, 232, 240 );
-		$pdf->Line( 18, 142, 192, 142 );
+		$pdf->Line( 18, $divider_y, 192, $divider_y );
 
 		$total_label = $paid ? 'TOTAL PAID' : 'TOTAL DUE';
 		$pdf->SetFont( 'Helvetica', 'B', 7.5 );
 		$pdf->SetTextColor( 112, 118, 130 );
-		$pdf->SetXY( 108, 146 );
+		$pdf->SetXY( 108, $divider_y + 4 );
 		$pdf->Cell( 38, 6, $total_label, 0, 0, 'R' );
 		$pdf->SetFont( 'Helvetica', 'B', 14 );
 		$pdf->SetTextColor( 26, 22, 84 );
 		$pdf->Cell( 42, 6, self::money( $payment['amount'], $payment['currency'] ), 0, 0, 'R' );
 
-		$box_y = 160;
+		$box_y = $has_fee ? 166 : 160;
 
 		if ( $paid ) {
 			self::draw_note_box(
@@ -390,6 +402,8 @@ class MMS_Billing {
 		$pdf->Cell( 42, 5, 'AMOUNT', 0, 0, 'R' );
 
 		$period = self::period_label( $application, $payment, $type );
+		$pricing = MMS_Payments::payment_breakdown( $payment );
+		$has_fee = $pricing['transaction_fee'] > 0;
 
 		$pdf->SetTextColor( 26, 22, 84 );
 		$pdf->SetFont( 'Helvetica', 'B', 10 );
@@ -409,14 +423,24 @@ class MMS_Billing {
 		$pdf->SetFont( 'Helvetica', 'B', 11 );
 		$pdf->SetTextColor( 26, 22, 84 );
 		$pdf->SetXY( 150, 127 );
-		$pdf->Cell( 42, 6, self::money( $payment['amount'], $payment['currency'] ), 0, 0, 'R' );
+		$pdf->Cell( 42, 6, self::money( $pricing['base_amount'], $payment['currency'] ), 0, 0, 'R' );
 
+		if ( $has_fee ) {
+			$pdf->SetFont( 'Helvetica', '', 9 );
+			$pdf->SetTextColor( 55, 63, 75 );
+			$pdf->SetXY( 21, 138 );
+			$pdf->Cell( 88, 5, 'ToyyibPay transaction fee', 0, 0, 'L' );
+			$pdf->SetXY( 150, 137 );
+			$pdf->Cell( 42, 5, self::money( $pricing['transaction_fee'], $payment['currency'] ), 0, 0, 'R' );
+		}
+
+		$divider_y = $has_fee ? 149 : 142;
 		$pdf->SetDrawColor( 226, 232, 240 );
-		$pdf->Line( 18, 142, 192, 142 );
+		$pdf->Line( 18, $divider_y, 192, $divider_y );
 
 		$pdf->SetFont( 'Helvetica', 'B', 7.5 );
 		$pdf->SetTextColor( 112, 118, 130 );
-		$pdf->SetXY( 108, 146 );
+		$pdf->SetXY( 108, $divider_y + 4 );
 		$pdf->Cell( 38, 6, 'TOTAL RECEIVED', 0, 0, 'R' );
 		$pdf->SetFont( 'Helvetica', 'B', 14 );
 		$pdf->SetTextColor( 26, 22, 84 );
@@ -424,7 +448,7 @@ class MMS_Billing {
 
 		self::draw_note_box(
 			$pdf,
-			160,
+			$has_fee ? 166 : 160,
 			'PAYMENT DETAILS',
 			array(
 				'Date paid'   => self::date_label( $payment['paid_at'] ),
